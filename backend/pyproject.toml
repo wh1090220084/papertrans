@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "papertrans-backend"
+version = "0.1.0"
+description = "Local paper translation workspace"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.135,<0.136",
+  "httpx>=0.28,<1",
+  "pillow>=11,<13",
+  "pydantic>=2.11,<3",
+  "pymupdf>=1.26,<2",
+  "python-multipart>=0.0.20,<1",
+  "sqlalchemy>=2.0,<3",
+  "uvicorn[standard]>=0.42,<0.43",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=9,<10",
+]
+inference = [
+  "transformers>=5.6,<6",
+]
+ppstructure = [
+  "paddlex[ocr]>=3.7,<3.8",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

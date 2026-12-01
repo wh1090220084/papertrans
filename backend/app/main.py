@@ -1,0 +1,48 @@
+from pathlib import Path
+
+from fastapi import FastAPI
+
+from app.api.health import router as health_router
+from app.api.languages import router as languages_router
+from app.api.nodes import router as nodes_router
+from app.api.translations import router as translations_router
+from app.core.config import Settings
+from app.core.lifespan import app_lifespan
+from app.db.base import Base
+from app.db.session import create_engine_for_url, create_session_factory, migrate_schema
+from app import models  # noqa: F401
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    start_background_worker: bool = True,
+) -> FastAPI:
+    resolved = settings or Settings.from_root(Path(__file__).parents[2])
+    engine = create_engine_for_url(resolved.database_url)
+    Base.metadata.create_all(bind=engine)
+    migrate_schema(engine)
+    app = FastAPI(title="Paper Translation", lifespan=app_lifespan)
+    app.state.settings = resolved
+    app.state.engine = engine
+    app.state.session_factory = create_session_factory(engine)
+    app.state.worker = None
+    app.state.worker_thread = None
+    if start_background_worker:
+        from app.pipeline.runner import PaperTranslationPipeline
+        from app.services.worker import TranslationWorker
+
+        pipeline = PaperTranslationPipeline(
+            session_factory=app.state.session_factory,
+            data_dir=resolved.data_dir,
+            project_root=resolved.project_root,
+        )
+        app.state.worker = TranslationWorker(app.state.session_factory, pipeline)
+    app.include_router(health_router, prefix="/api")
+    app.include_router(languages_router, prefix="/api")
+    app.include_router(nodes_router, prefix="/api")
+    app.include_router(translations_router, prefix="/api")
+    return app
+
+
+app = create_app()

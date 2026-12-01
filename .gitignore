@@ -1,0 +1,36 @@
+# Local model weights and downloaded assets
+Tencent-Hunyuan/
+xiaomi-research/
+DocLayout-YOLO/
+
+# Runtime data and generated artifacts
+data/
+.superpowers/
+.git.sandbox-owned/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest-tmp/
+.venv/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+frontend/*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
+
+# Local configuration
+.env
+*.log
+doc/
+xiaomi-research/
+Tencent-Hunyuan/
+DocLayout-YOLO/
+

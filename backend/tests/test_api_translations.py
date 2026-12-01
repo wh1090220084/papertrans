@@ -1,0 +1,87 @@
+from app.models import Translation
+
+
+def _create_url_translation(client, code: str = "vi"):
+    return client.post(
+        "/api/translations",
+        json={
+            "source_kind": "url",
+            "source_value": "https://example.com/paper.pdf",
+            "target_language_code": code,
+        },
+    )
+
+
+def test_create_list_and_get_translation(client):
+    response = _create_url_translation(client)
+    assert response.status_code == 202
+    created = response.json()
+    assert created["status"] == "queued"
+    assert created["progress"] == 0
+    assert created["target_language_name_zh"] == "越南语"
+
+    listed = client.get("/api/translations")
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == created["id"]
+
+    detail = client.get(f"/api/translations/{created['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["source_value"] == "https://example.com/paper.pdf"
+
+
+def test_translation_rejects_unknown_language_and_invalid_source(client):
+    assert _create_url_translation(client, "unknown").status_code == 422
+    invalid = client.post(
+        "/api/translations",
+        json={
+            "source_kind": "url",
+            "source_value": "file:///local/paper.pdf",
+            "target_language_code": "vi",
+        },
+    )
+    assert invalid.status_code == 422
+
+
+def test_translation_moves_between_nodes(client):
+    translation_id = _create_url_translation(client).json()["id"]
+    node_id = client.post("/api/nodes", json={"name": "多模态"}).json()["id"]
+
+    moved = client.patch(f"/api/translations/{translation_id}", json={"node_id": node_id})
+    assert moved.status_code == 200
+    assert moved.json()["node_id"] == node_id
+
+    cleared = client.patch(f"/api/translations/{translation_id}", json={"node_id": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["node_id"] is None
+
+    unknown = client.patch(f"/api/translations/{translation_id}", json={"node_id": "missing"})
+    assert unknown.status_code == 422
+
+
+def test_retry_failed_translation_requeues_it(client):
+    created = _create_url_translation(client).json()
+    with client.app.state.session_factory() as session:
+        stored = session.get(Translation, created["id"])
+        stored.status = "failed"
+        stored.error_message = "OCR failed"
+        session.commit()
+
+    retried = client.post(f"/api/translations/{created['id']}/retry")
+    assert retried.status_code == 202
+    assert retried.json()["status"] == "queued"
+    assert retried.json()["error_message"] is None
+
+
+def test_upload_creates_managed_source_pdf(client):
+    response = client.post(
+        "/api/translations",
+        data={"target_language_code": "en"},
+        files={"file": ("paper.pdf", b"%PDF-1.7\nfixture", "application/pdf")},
+    )
+    assert response.status_code == 202
+    created = response.json()
+    assert created["source_kind"] == "upload"
+    assert created["source_value"] == "paper.pdf"
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
+    assert (paper_dir / "source.pdf").read_bytes().startswith(b"%PDF-")

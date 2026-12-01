@@ -1,0 +1,602 @@
+import gc
+import os
+import re
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import Translation, TranslationBlock, utc_now
+from app.pipeline.artifacts import (
+    build_cache_key,
+    file_sha256,
+    load_layout_cache,
+    load_ocr_cache,
+    save_layout_cache,
+    save_ocr_cache,
+)
+from app.pipeline.contracts import Block, BlockKind
+from app.pipeline.equations import (
+    EquationNumber,
+    extract_equation_numbers,
+    match_equation_number,
+)
+from app.pipeline.ingestion import IngestionError, IngestionService
+from app.pipeline.markdown import (
+    assemble_markdown,
+    normalize_formula_markdown,
+    normalize_heading_text,
+)
+from app.pipeline.models import LayoutRegion, RenderedPage
+from app.pipeline.ocr import XiaomiOcrEngine
+from app.pipeline.pdf import PdfRenderer
+from app.pipeline.pp_structure import PPStructureV3Analyzer
+from app.pipeline.translator import HyMtTranslator, TranslationEngine
+from app.schemas.language import Language
+
+StageCallback = Callable[[str, int], None]
+_MARKDOWN_HEADING_PREFIX = re.compile(r"^\s{0,3}#{1,6}\s*")
+
+
+def _empty_stage(_status: str, _progress: int) -> None:
+    return None
+
+
+def _normalize_ocr_text(kind: str, text: str) -> str:
+    normalized = text.strip()
+    if kind in {"title", "heading"}:
+        normalized = _MARKDOWN_HEADING_PREFIX.sub("", normalized)
+    return normalized
+
+
+class PaperTranslationPipeline:
+    def __init__(
+        self,
+        *,
+        session_factory: sessionmaker[Session],
+        data_dir: Path,
+        project_root: Path,
+        renderer: PdfRenderer | None = None,
+        layout_detector: PPStructureV3Analyzer | None = None,
+        ocr_engine: XiaomiOcrEngine | None = None,
+        translator: TranslationEngine | None = None,
+    ) -> None:
+        self.session_factory = session_factory
+        self.data_dir = Path(data_dir)
+        self.project_root = Path(project_root)
+        self.renderer = renderer or PdfRenderer(dpi=180)
+        if layout_detector is None:
+            layout_detector = PPStructureV3Analyzer(
+                device=os.environ.get("PAPERTRANS_PP_DEVICE", "gpu:0")
+            )
+        self.layout_detector = layout_detector
+        if ocr_engine is None:
+            try:
+                ocr_batch_size = int(
+                    os.environ.get("PAPERTRANS_XIAOMI_OCR_BATCH_SIZE", "4")
+                )
+            except ValueError:
+                ocr_batch_size = 4
+            ocr_engine = XiaomiOcrEngine(
+                self.project_root / "xiaomi-research" / "Xiaomi-OCR-0",
+                device=os.environ.get("PAPERTRANS_XIAOMI_DEVICE"),
+                batch_size=ocr_batch_size,
+            )
+        self.ocr_engine = ocr_engine
+        self.translator = translator or TranslationEngine(
+            HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B")
+        )
+
+    def run(
+        self,
+        translation_id: str,
+        on_stage: StageCallback = _empty_stage,
+    ) -> None:
+        with self.session_factory() as session:
+            translation = session.get(Translation, translation_id)
+            if translation is None:
+                raise RuntimeError(f"Translation not found: {translation_id}")
+            paper_dir = self.data_dir / "papers" / translation.id
+            source_path = paper_dir / "source.pdf"
+            if not source_path.is_file():
+                on_stage("downloading" if translation.source_kind == "url" else "rendering", 5)
+                ingestion = IngestionService()
+                try:
+                    ingested = ingestion.ingest(
+                        translation.source_kind,
+                        translation.source_value,
+                        paper_dir,
+                    )
+                except IngestionError:
+                    raise
+                finally:
+                    ingestion.close()
+                translation.source_pdf_path = "source.pdf"
+                translation.source_value = ingested.canonical_source
+                if translation.title == "待解析论文":
+                    translation.title = ingested.title
+                session.commit()
+
+            language = Language(
+                code=translation.target_language_code,
+                en_name=translation.target_language_name_en,
+                zh_name=translation.target_language_name_zh,
+            )
+
+        on_stage("rendering", 10)
+        pages = self.renderer.render(source_path, paper_dir / "rendered")
+        equation_numbers = extract_equation_numbers(source_path, pages)
+
+        on_stage("layout", 15)
+        detected, layout_cache_key = self._layout_or_detect(
+            source_path,
+            pages,
+            paper_dir / "analysis" / "layout.json",
+        )
+        on_stage("layout", 20)
+        records = self._recognize_pages(
+            translation_id,
+            pages,
+            detected,
+            paper_dir,
+            layout_cache_key,
+            equation_numbers,
+            on_stage,
+        )
+        self._release_ocr_models()
+
+        translated_records: list[tuple[TranslationBlock, Block]] = []
+        total_text = max(1, sum(1 for record, _block in records if record.kind not in {"figure", "table", "formula"}))
+        translated_index = 0
+        for record, block in records:
+            if record.kind in {"figure", "table", "formula"}:
+                translated_records.append((record, block))
+                continue
+            source_text = record.source_text or ""
+            if source_text.strip() and not record.translated_text:
+                record.translated_text = self.translator.translate_block(source_text, language)
+                self._save_translated_block(record)
+            translated_index += 1
+            on_stage("translating", 35 + round(50 * translated_index / total_text))
+            translated_records.append((record, self._translated_block(block, record.translated_text)))
+
+        on_stage("assembling", 90)
+        first_title = next(
+            (
+                record.translated_text or record.source_text
+                for record, _block in translated_records
+                if record.kind == "title" and (record.translated_text or record.source_text)
+            ),
+            None,
+        )
+        with self.session_factory() as session:
+            translation = session.get(Translation, translation_id)
+            raw_title = first_title or translation.title
+            title = normalize_heading_text(raw_title) or raw_title
+            translation.title = title
+            asset_prefix = ""
+            translated_markdown = assemble_markdown(
+                title,
+                [block for _record, block in translated_records],
+                asset_prefix,
+            )
+            source_markdown = assemble_markdown(
+                title,
+                [
+                    Block(
+                        kind=block.kind,
+                        source_text=block.source_text,
+                        translated_text=None,
+                        asset_path=block.asset_path,
+                        page_number=record.page_number,
+                    )
+                    for record, block in translated_records
+                ],
+                asset_prefix,
+            )
+            (paper_dir / "translated.md").write_text(translated_markdown, encoding="utf-8")
+            (paper_dir / "source.md").write_text(source_markdown, encoding="utf-8")
+            translation.updated_at = utc_now()
+            session.commit()
+
+    def _layout_or_detect(
+        self,
+        source_path: Path,
+        pages: list[RenderedPage],
+        cache_path: Path,
+    ) -> tuple[dict[int, list[LayoutRegion]], str]:
+        analyzer_version = str(
+            getattr(
+                self.layout_detector,
+                "cache_version",
+                type(self.layout_detector).__name__,
+            )
+        )
+        render_signature = build_cache_key(
+            file_sha256(source_path),
+            str(getattr(self.renderer, "cache_version", type(self.renderer).__name__)),
+            str(getattr(self.renderer, "dpi", "")),
+            *(
+                f"{page.page_number}:{page.width}:{page.height}:"
+                f"{file_sha256(page.image_path)}"
+                for page in pages
+            ),
+        )
+        cache_key = build_cache_key(
+            render_signature,
+            analyzer_version,
+            "layout-v2",
+        )
+        cached = load_layout_cache(
+            cache_path,
+            cache_key,
+            expected_page_numbers=[page.page_number for page in pages],
+        )
+        if cached is not None:
+            return cached, cache_key
+
+        detect_pdf = getattr(self.layout_detector, "detect_pdf", None)
+        detect_many = getattr(self.layout_detector, "detect_many", None)
+        if callable(detect_pdf):
+            detected = detect_pdf(source_path, pages)
+        elif callable(detect_many):
+            detected = detect_many(pages)
+        else:
+            detected = {page.page_number: self.layout_detector.detect(page) for page in pages}
+        detected = self._with_page_text_fallback(pages, detected)
+        save_layout_cache(cache_path, cache_key, detected)
+        return detected, cache_key
+
+    @staticmethod
+    def _with_page_text_fallback(
+        pages: list[RenderedPage],
+        detected: dict[int, list[LayoutRegion]],
+    ) -> dict[int, list[LayoutRegion]]:
+        normalized = dict(detected)
+        for page in pages:
+            if not normalized.get(page.page_number) and page.text:
+                normalized[page.page_number] = [
+                    LayoutRegion(
+                        kind="text",
+                        bbox=(0, 0, page.width, page.height),
+                        confidence=1.0,
+                        text=page.text,
+                    )
+                ]
+        return normalized
+
+    def _load_prior_blocks(
+        self,
+        translation_id: str,
+    ) -> dict[tuple[int, int], tuple[str | None, str | None]]:
+        with self.session_factory() as session:
+            return {
+                (block.page_number, block.reading_order): (
+                    block.source_text,
+                    block.translated_text,
+                )
+                for block in session.scalars(
+                    select(TranslationBlock).where(
+                        TranslationBlock.translation_id == translation_id
+                    )
+                )
+            }
+
+    def _save_page_blocks(
+        self,
+        translation_id: str,
+        page_number: int,
+        records: list[tuple[TranslationBlock, Block]],
+        prior: dict[tuple[int, int], tuple[str | None, str | None]],
+    ) -> None:
+        with self.session_factory() as session:
+            session.execute(
+                delete(TranslationBlock).where(
+                    TranslationBlock.translation_id == translation_id,
+                    TranslationBlock.page_number == page_number,
+                )
+            )
+            for record, _block in records:
+                prior_source, prior_translation = prior.get(
+                    (record.page_number, record.reading_order),
+                    (None, None),
+                )
+                if (
+                    prior_source == record.source_text
+                    and prior_translation
+                ):
+                    record.translated_text = prior_translation
+                record.translation_id = translation_id
+                session.add(record)
+            session.commit()
+
+    def _save_translated_block(self, record: TranslationBlock) -> None:
+        with self.session_factory() as session:
+            stored = session.get(TranslationBlock, record.id)
+            if stored is None:
+                raise RuntimeError(f"Translation block disappeared: {record.id}")
+            stored.translated_text = record.translated_text
+            session.commit()
+
+    def _recognize_pages(
+        self,
+        translation_id: str,
+        pages: list[RenderedPage],
+        detected: dict[int, list[LayoutRegion]],
+        paper_dir: Path,
+        layout_cache_key: str,
+        equation_numbers: dict[int, list[EquationNumber]],
+        on_stage: StageCallback,
+    ) -> list[tuple[TranslationBlock, Block]]:
+        records: list[tuple[TranslationBlock, Block]] = []
+        prior = self._load_prior_blocks(translation_id)
+        self._delete_orphan_blocks(
+            translation_id,
+            {page.page_number for page in pages},
+        )
+        ocr_version = str(
+            getattr(
+                self.ocr_engine,
+                "cache_version",
+                type(self.ocr_engine).__name__,
+            )
+        )
+        ocr_cache_key = build_cache_key(
+            layout_cache_key,
+            ocr_version,
+            "ocr-v1",
+        )
+        assets_dir = paper_dir / "assets"
+        if assets_dir.exists():
+            shutil.rmtree(assets_dir)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        total_pages = max(1, len(pages))
+
+        for page_index, page in enumerate(pages):
+            regions = detected.get(page.page_number, [])
+            if not regions and page.text:
+                regions = [
+                    LayoutRegion(
+                        kind="text",
+                        bbox=(0, 0, page.width, page.height),
+                        confidence=1.0,
+                        text=page.text,
+                    )
+                ]
+
+            page_records = self._prepare_page(
+                page,
+                regions,
+                assets_dir,
+                paper_dir / "analysis" / "ocr",
+                ocr_cache_key,
+                equation_numbers.get(page.page_number, []),
+            )
+            self._save_page_blocks(
+                translation_id,
+                page.page_number,
+                page_records,
+                prior,
+            )
+            records.extend(page_records)
+            on_stage(
+                "ocr",
+                23 + round(10 * (page_index + 1) / total_pages),
+            )
+
+        return records
+
+    def _delete_orphan_blocks(
+        self,
+        translation_id: str,
+        page_numbers: set[int],
+    ) -> None:
+        with self.session_factory() as session:
+            statement = delete(TranslationBlock).where(
+                TranslationBlock.translation_id == translation_id
+            )
+            if page_numbers:
+                statement = statement.where(
+                    TranslationBlock.page_number.not_in(page_numbers)
+                )
+            session.execute(statement)
+            session.commit()
+
+    def _prepare_page(
+        self,
+        page: RenderedPage,
+        regions: list[LayoutRegion],
+        assets_dir: Path,
+        ocr_cache_dir: Path,
+        ocr_cache_key: str,
+        equation_numbers: list[EquationNumber],
+    ) -> list[tuple[TranslationBlock, Block]]:
+        visual_bboxes = tuple(
+            region.bbox
+            for region in regions
+            if region.kind in {"figure", "table"}
+        )
+        text_regions = [
+            (order, region, self._block_kind(region.kind))
+            for order, region in enumerate(regions)
+            if region.kind not in {"figure", "table"}
+        ]
+        cache_path = ocr_cache_dir / f"page-{page.page_number:04d}.json"
+        texts = load_ocr_cache(
+            cache_path,
+            ocr_cache_key,
+            page.page_number,
+            len(text_regions),
+        )
+        if texts is None:
+            if text_regions and self.ocr_engine is None:
+                raise RuntimeError("Xiaomi OCR is required for text blocks")
+            recognize_many = getattr(self.ocr_engine, "recognize_many", None)
+            if callable(recognize_many):
+                raw_texts = recognize_many(
+                    page.image_path,
+                    [region for _order, region, _kind in text_regions],
+                    page=page,
+                    exclude_bboxes=visual_bboxes,
+                )
+            else:
+                raw_texts = [
+                    self.ocr_engine.recognize(
+                        page.image_path,
+                        region,
+                        page=page,
+                        exclude_bboxes=visual_bboxes,
+                    )
+                    for _order, region, _kind in text_regions
+                ]
+            texts = [
+                _normalize_ocr_text(kind, source_text)
+                for (_order, _region, kind), source_text in zip(
+                    text_regions,
+                    raw_texts,
+                    strict=True,
+                )
+            ]
+            save_ocr_cache(
+                cache_path,
+                ocr_cache_key,
+                page.page_number,
+                len(text_regions),
+                texts,
+            )
+
+        texts_by_order = {
+            order: texts[index]
+            for index, (order, _region, _kind) in enumerate(text_regions)
+        }
+        page_records: list[tuple[TranslationBlock, Block]] = []
+        used_equation_numbers: set[int] = set()
+        for order, region in enumerate(regions):
+            kind = self._block_kind(region.kind)
+            asset_rel: str | None = None
+            source_text: str | None = None
+            if kind in {"figure", "table"}:
+                asset_rel = self._save_region_crop(
+                    page.image_path,
+                    region,
+                    assets_dir,
+                    page.page_number,
+                    order,
+                    "figure" if kind == "figure" else "table",
+                )
+            else:
+                source_text = texts_by_order[order]
+                if kind == "formula":
+                    equation = match_equation_number(
+                        region.bbox,
+                        [
+                            candidate
+                            for candidate in equation_numbers
+                            if candidate.number not in used_equation_numbers
+                        ],
+                    )
+                    source_text = normalize_formula_markdown(
+                        source_text,
+                        equation_number=equation.number if equation else None,
+                    )
+                    if equation is not None:
+                        used_equation_numbers.add(equation.number)
+
+            block = Block(
+                kind=kind,
+                source_text=source_text,
+                translated_text=None,
+                asset_path=asset_rel,
+                page_number=page.page_number,
+            )
+            record = TranslationBlock(
+                page_number=page.page_number,
+                reading_order=order,
+                kind=kind,
+                source_text=source_text,
+                asset_path=asset_rel,
+                bounding_box_json="[" + ",".join(str(value) for value in region.bbox) + "]",
+                confidence=region.confidence,
+            )
+            page_records.append((record, block))
+        return page_records
+
+    @staticmethod
+    def _block_kind(kind: str) -> BlockKind:
+        if kind == "text":
+            return "paragraph"
+        return kind  # type: ignore[return-value]
+
+    @staticmethod
+    def _translated_block(block: Block, translated_text: str | None) -> Block:
+        return Block(
+            kind=block.kind,
+            source_text=block.source_text,
+            translated_text=translated_text,
+            asset_path=block.asset_path,
+            page_number=block.page_number,
+        )
+
+    @staticmethod
+    def _save_region_crop(
+        page_image: Path,
+        region: LayoutRegion,
+        assets_dir: Path,
+        page_number: int,
+        order: int,
+        label: str,
+    ) -> str:
+        relative_path = f"assets/page-{page_number:04d}-{label}-{order:04d}.png"
+        output_path = assets_dir.parent / relative_path
+        with Image.open(page_image) as image:
+            if region.crop_bbox is not None:
+                crop_box = region.crop_bbox
+            else:
+                x1, y1, x2, y2 = region.bbox
+                padding_x = max(16, min(24, round(image.width * 0.015)))
+                padding_y = max(16, min(24, round(image.height * 0.015)))
+                crop_box = (
+                    max(0, round(x1) - padding_x),
+                    max(0, round(y1) - padding_y),
+                    min(image.width, round(x2) + padding_x),
+                    min(image.height, round(y2) + padding_y),
+                )
+            crop = image.crop(tuple(round(value) for value in crop_box))
+            if region.crop_mask_bboxes:
+                draw = ImageDraw.Draw(crop)
+                for mask_box in region.crop_mask_bboxes:
+                    x1 = max(crop_box[0], round(mask_box[0]) - 2)
+                    y1 = max(crop_box[1], round(mask_box[1]) - 2)
+                    x2 = min(crop_box[2], round(mask_box[2]) + 2)
+                    y2 = min(crop_box[3], round(mask_box[3]) + 2)
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    draw.rectangle(
+                        (
+                            x1 - round(crop_box[0]),
+                            y1 - round(crop_box[1]),
+                            x2 - round(crop_box[0]),
+                            y2 - round(crop_box[1]),
+                        ),
+                        fill="white",
+                    )
+            crop.save(output_path)
+        return relative_path
+
+    def _release_ocr_models(self) -> None:
+        unload_layout = getattr(self.layout_detector, "unload", None)
+        if callable(unload_layout):
+            unload_layout()
+        if self.ocr_engine is not None:
+            self.ocr_engine.unload()
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
