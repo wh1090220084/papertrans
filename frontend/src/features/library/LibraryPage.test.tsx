@@ -9,6 +9,7 @@ import { LibraryPage } from "../../pages/LibraryPage";
 
 vi.mock("../../api/client", () => ({
   createTranslation: vi.fn(),
+  deleteTranslation: vi.fn(),
   deleteNode: vi.fn(),
   createNode: vi.fn(),
   listLanguages: vi.fn(),
@@ -59,6 +60,7 @@ beforeEach(() => {
   ]);
   vi.mocked(api.listTranslations).mockResolvedValue([paper]);
   vi.mocked(api.createTranslation).mockResolvedValue({ ...paper, status: "queued" });
+  vi.mocked(api.deleteTranslation).mockResolvedValue();
   vi.mocked(api.updateTranslation).mockResolvedValue({ ...paper, node_id: "node-1" });
 });
 
@@ -102,4 +104,31 @@ test("drops a paper onto a custom node", async () => {
   await waitFor(() => {
     expect(api.updateTranslation).toHaveBeenCalledWith("paper-1", { node_id: "node-1" });
   });
+});
+
+test("deletes a completed paper after confirmation", async () => {
+  const user = userEvent.setup();
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  renderLibrary();
+
+  const deleteButton = await screen.findByRole("button", {
+    name: "删除论文 A Useful Paper",
+  });
+  await user.click(deleteButton);
+
+  await waitFor(() => {
+    expect(api.deleteTranslation).toHaveBeenCalledWith("paper-1");
+  });
+});
+
+test("does not show delete action for an active paper", async () => {
+  vi.mocked(api.listTranslations).mockResolvedValue([
+    { ...paper, status: "translating", progress: 45 },
+  ]);
+  renderLibrary();
+
+  expect(await screen.findByText("A Useful Paper")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "删除论文 A Useful Paper" }),
+  ).not.toBeInTheDocument();
 });

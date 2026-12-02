@@ -2,7 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { listLanguages, listNodes, listTranslations, updateTranslation } from "../api/client";
+import {
+  deleteTranslation,
+  listLanguages,
+  listNodes,
+  listTranslations,
+  updateTranslation,
+} from "../api/client";
 import { NewTranslationPanel } from "../features/library/NewTranslationPanel";
 import { NodeSidebar, type NodeFilter } from "../features/library/NodeSidebar";
 import { PaperList } from "../features/library/PaperList";
@@ -43,6 +49,14 @@ export function LibraryPage() {
     mutationFn: ({ paperId, nodeId }: { paperId: string; nodeId: string | null }) =>
       updateTranslation(paperId, { node_id: nodeId }),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["translations"] });
+    },
+  });
+  const deleteMutation = useMutation({
+    mutationFn: (paperId: string) => deleteTranslation(paperId),
+    onSuccess: (_data, paperId) => {
+      queryClient.removeQueries({ queryKey: ["translation", paperId] });
+      queryClient.removeQueries({ queryKey: ["translation-markdown", paperId] });
       queryClient.invalidateQueries({ queryKey: ["translations"] });
     },
   });
@@ -123,9 +137,25 @@ export function LibraryPage() {
             papers={visiblePapers}
             nodes={nodesQuery.data ?? []}
             loading={translationsQuery.isLoading}
+            deletingPaperId={
+              deleteMutation.isPending ? deleteMutation.variables ?? null : null
+            }
+            onDelete={(paper) => {
+              if (
+                window.confirm(
+                  `确定删除《${paper.title}》及其全部本地文件？此操作不可恢复。`,
+                )
+              ) {
+                deleteMutation.mutate(paper.id);
+              }
+            }}
           />
         )}
-        {moveMutation.error && <p className="form-error">{moveMutation.error.message}</p>}
+        {(moveMutation.error || deleteMutation.error) && (
+          <p className="form-error">
+            {(moveMutation.error ?? deleteMutation.error)?.message}
+          </p>
+        )}
       </section>
     </div>
   );

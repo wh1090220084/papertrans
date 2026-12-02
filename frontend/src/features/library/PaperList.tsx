@@ -1,4 +1,4 @@
-import { ArrowUpRight, Folder, LoaderCircle } from "lucide-react";
+import { ArrowUpRight, Folder, LoaderCircle, Trash2 } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import type { LibraryNode, Translation } from "../../api/types";
@@ -18,6 +18,8 @@ interface PaperListProps {
   papers: Translation[];
   nodes: LibraryNode[];
   loading: boolean;
+  onDelete: (paper: Translation) => void;
+  deletingPaperId: string | null;
 }
 
 function formatDate(value: string) {
@@ -29,7 +31,13 @@ function formatDate(value: string) {
   }).format(new Date(value));
 }
 
-export function PaperList({ papers, nodes, loading }: PaperListProps) {
+export function PaperList({
+  papers,
+  nodes,
+  loading,
+  onDelete,
+  deletingPaperId,
+}: PaperListProps) {
   const nodeNames = new Map(nodes.map((node) => [node.id, node.name]));
 
   if (loading) {
@@ -54,6 +62,8 @@ export function PaperList({ papers, nodes, loading }: PaperListProps) {
     <div className="paper-list" role="list">
       {papers.map((paper) => {
         const dragging = ACTIVE_STATUSES.has(paper.status);
+        const deletable = paper.status === "completed" || paper.status === "failed";
+        const deleting = deletingPaperId === paper.id;
         return (
           <article
             className="paper-row"
@@ -83,7 +93,25 @@ export function PaperList({ papers, nodes, loading }: PaperListProps) {
               {paper.error_message && <p className="paper-error">{paper.error_message}</p>}
             </div>
             <div className="paper-state">
-              <StatusBadge status={paper.status} />
+              <div className="paper-status-line">
+                <StatusBadge status={paper.status} />
+                {deletable && (
+                  <button
+                    className="paper-delete"
+                    type="button"
+                    title="删除论文"
+                    aria-label={`删除论文 ${paper.title}`}
+                    disabled={deleting}
+                    onClick={() => onDelete(paper)}
+                  >
+                    {deleting ? (
+                      <LoaderCircle className="spin" size={15} />
+                    ) : (
+                      <Trash2 size={15} />
+                    )}
+                  </button>
+                )}
+              </div>
               {dragging && (
                 <div
                   className="progress-track"

@@ -146,6 +146,53 @@ def _merge_vertically_adjacent_tables(
     return other_boxes + [("table", box) for box in merged_tables]
 
 
+def _spans_columns(region: LayoutRegion, page_width: float) -> bool:
+    x1, _y1, x2, _y2 = region.bbox
+    return x1 <= page_width * 0.45 and x2 >= page_width * 0.55
+
+
+def _order_column_group(
+    regions: list[LayoutRegion],
+    page_width: float,
+) -> list[LayoutRegion]:
+    left: list[LayoutRegion] = []
+    right: list[LayoutRegion] = []
+    for region in regions:
+        center_x = (region.bbox[0] + region.bbox[2]) / 2
+        (left if center_x <= page_width / 2 else right).append(region)
+    sort_key = lambda region: (region.bbox[1], region.bbox[0])
+    return sorted(left, key=sort_key) + sorted(right, key=sort_key)
+
+
+def _order_regions_for_reading(
+    regions: list[LayoutRegion],
+    page_width: float,
+) -> list[LayoutRegion]:
+    spanning = sorted(
+        [region for region in regions if _spans_columns(region, page_width)],
+        key=lambda region: (region.bbox[1], region.bbox[0]),
+    )
+    column_regions = [
+        region for region in regions if not _spans_columns(region, page_width)
+    ]
+    ordered: list[LayoutRegion] = []
+    remaining = list(column_regions)
+    for region in spanning:
+        above = [
+            candidate
+            for candidate in remaining
+            if candidate.bbox[3] <= region.bbox[1] + 2
+        ]
+        ordered.extend(_order_column_group(above, page_width))
+        above_ids = {id(candidate) for candidate in above}
+        remaining = [
+            candidate for candidate in remaining if id(candidate) not in above_ids
+        ]
+        ordered.append(region)
+    ordered.extend(_order_column_group(remaining, page_width))
+    return ordered
+
+
 def _visual_crop_bbox(
     visual_box: tuple[float, float, float, float],
     caption_box: tuple[float, float, float, float] | None,
@@ -367,17 +414,13 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
         if id(region) not in assigned_caption_ids
         and not any(_intersection_ratio(region.bbox, box) > 0.25 for box in visual_boxes)
     ]
-    geometric_regions = sorted(
-        [(0, region) for region in visual_regions] + filtered_text,
-        key=lambda item: (
-            item[1].bbox[1],
-            item[1].bbox[0],
-            0 if item[1].kind in {"figure", "table"} else 1,
-        ),
+    ordered_region_values = _order_regions_for_reading(
+        [region for _order, region in filtered_text] + visual_regions,
+        width,
     )
     ordered_regions = [
         [order, region]
-        for order, (_original_order, region) in enumerate(geometric_regions)
+        for order, region in enumerate(ordered_region_values)
     ]
     for visual_item in ordered_regions:
         visual_order, visual_region = visual_item
@@ -419,7 +462,7 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
 
 
 class PPStructureV3Analyzer:
-    cache_version = "pp-structure-layout-v2"
+    cache_version = "pp-structure-layout-v3"
 
     def __init__(self, *, device: str = "cpu") -> None:
         self.device = device

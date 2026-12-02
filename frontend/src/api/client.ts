@@ -115,6 +115,26 @@ export function retryTranslation(id: string): Promise<Translation> {
   });
 }
 
+export async function deleteTranslation(id: string): Promise<void> {
+  const response = await fetch(`/api/translations/${id}`, { method: "DELETE" });
+  if (!response.ok) {
+    let message = `删除论文失败 (${response.status})`;
+    try {
+      const data = (await response.json()) as {
+        detail?: string | { message?: string };
+      };
+      if (typeof data.detail === "string") {
+        message = data.detail;
+      } else if (data.detail?.message) {
+        message = data.detail.message;
+      }
+    } catch {
+      // Keep the status-based fallback when the server does not return JSON.
+    }
+    throw new ApiError(message, response.status);
+  }
+}
+
 export async function getTranslatedMarkdown(id: string): Promise<string> {
   const response = await fetch(`/api/translations/${id}/translated.md`);
   if (!response.ok) {

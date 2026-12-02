@@ -1,13 +1,16 @@
 import re
+from functools import lru_cache
 from pathlib import PurePosixPath
 
 from app.pipeline.contracts import Block
+from app.pipeline.protect import strip_prompt_echo
 
 _DISPLAY_LATEX = re.compile(r"\\\[([\s\S]+?)\\\]")
 _INLINE_LATEX = re.compile(r"\\\(([\s\S]+?)\\\)")
 _TEXTBF = re.compile(r"\\textbf\s*\{([^{}]*)\}")
 _TEXT = re.compile(r"\\text\s*\{([^{}]*)\}")
 _TEXTIT = re.compile(r"\\textit\s*\{([^{}]*)\}")
+_BOXED = re.compile(r"\\(?:boxed|fbox)\s*\{([^{}]*)\}")
 _SECTION = re.compile(r"\\(?:sub)*section\s*\{([^{}]*)\}")
 _QUAD = re.compile(r"\\quad\b")
 _TABULAR = re.compile(
@@ -24,6 +27,16 @@ _NEW_BLOCK_PREFIX = re.compile(
     flags=re.IGNORECASE,
 )
 _TERMINAL_PUNCTUATION = tuple("。！？；.!?;")
+_MATH_STYLE_COMMAND = re.compile(
+    r"\\(?:dot|ddot|hat|bar|vec|tilde|widehat|widetilde|overline|underline|"
+    r"mathbf|mathit|mathcal|mathrm|mathsf|mathtt|text|textrm|rm|bf|it)"
+    r"(?![A-Za-z])"
+)
+_MAX_INLINE_FORMULA_LENGTH = 80
+_ADJACENT_PAGE_WINDOW = 6
+_FUZZY_COVERAGE = 0.75
+_SHORT_FORMULA_LENGTH = 8
+_SHORT_FUZZY_COVERAGE = 0.6
 
 
 def _safe_asset_path(asset_path: str) -> str:
@@ -53,7 +66,7 @@ def _strip_outer_latex(text: str) -> str:
 
 
 def normalize_heading_text(text: str) -> str:
-    normalized = _strip_outer_latex(text)
+    normalized = _strip_outer_latex(strip_prompt_echo(text))
     normalized = _TABLE_ENV.sub("", normalized)
     while _TABULAR.search(normalized):
         normalized = _TABULAR.sub(r"\1", normalized)
@@ -72,6 +85,8 @@ def normalize_heading_text(text: str) -> str:
         normalized = _TEXTBF.sub(r"\1", normalized)
     while _TEXTIT.search(normalized):
         normalized = _TEXTIT.sub(r"\1", normalized)
+    while _BOXED.search(normalized):
+        normalized = _BOXED.sub(r"\1", normalized)
     normalized = _TEXT.sub(r"\1", normalized)
     normalized = _SECTION.sub(r"\1", normalized)
     normalized = _QUAD.sub(" ", normalized)
@@ -83,7 +98,7 @@ def normalize_heading_text(text: str) -> str:
 def _normalize_text(text: str) -> str:
     normalized = _DISPLAY_LATEX.sub(
         lambda match: f"$${match.group(1).strip()}$$",
-        text,
+        strip_prompt_echo(text),
     )
     normalized = _INLINE_LATEX.sub(
         lambda match: f"${match.group(1).strip()}$",
@@ -186,6 +201,13 @@ def _text_only_display_content(text: str) -> str | None:
     return match.group(1).strip() if match is not None else None
 
 
+def _is_math_display_block(block: Block) -> bool:
+    source_text = (block.source_text or "").strip()
+    if not source_text or not _is_display_formula(source_text):
+        return False
+    return _text_only_display_content(source_text) is None
+
+
 def _format_display_block(block: Block) -> str | None:
     source_text = (block.source_text or "").strip()
     translated_text = (block.translated_text or "").strip()
@@ -219,26 +241,87 @@ def _formula_body(block: Block) -> str:
     return formula.strip()
 
 
+@lru_cache(maxsize=8192)
 def _canonical_math(text: str) -> str:
     normalized = _INLINE_LATEX.sub(r"\1", text)
     normalized = _DISPLAY_LATEX.sub(r"\1", normalized)
     normalized = normalized.replace("$", "")
+    normalized = re.sub(
+        r"\^\s*\{\s*\\prime\s*\}",
+        "'",
+        normalized,
+    )
+    normalized = normalized.replace("\\prime", "'")
+    normalized = re.sub(r"\^\s*'", "'", normalized)
     normalized = re.sub(
         r"\\begin\{array\}\{[^{}]*\}([\s\S]*?)\\end\{array\}",
         r"\1",
         normalized,
     )
     normalized = re.sub(
-        r"\\(?:left|right|,|;|!|quad|qquad|mathrm|rm|text)(?![A-Za-z])",
+        r"\\(?:dots|ldots|cdots)(?![A-Za-z])",
+        "...",
+        normalized,
+    )
+    normalized = re.sub(
+        r"\\(?:,|;|:|!|quad|qquad)",
         "",
         normalized,
     )
+    normalized = re.sub(
+        r"\\(?:left|right)(?![A-Za-z])",
+        "",
+        normalized,
+    )
+    normalized = _MATH_STYLE_COMMAND.sub("", normalized)
+    normalized = re.sub(r"\\tag\s*\{[^{}]*\}", "", normalized)
     normalized = normalized.replace("\\", "")
     normalized = normalized.replace("{", "").replace("}", "")
     normalized = re.sub(r"\s+", "", normalized)
     if normalized.startswith("(") and normalized.endswith(")"):
         normalized = normalized[1:-1]
     return normalized
+
+
+def _chunk_coverage(needle: str, haystack: str, size: int = 4) -> float:
+    """Return the fraction of ``needle`` character windows present in ``haystack``."""
+    if len(needle) < size or len(haystack) < size:
+        return 0.0
+    windows = [
+        needle[offset : offset + size]
+        for offset in range(len(needle) - size + 1)
+    ]
+    found = sum(1 for window in windows if window in haystack)
+    return found / len(windows)
+
+
+def _appears_in_text(formula: str, text: str) -> bool:
+    if formula in text:
+        return True
+    threshold = (
+        _FUZZY_COVERAGE
+        if len(formula) > _SHORT_FORMULA_LENGTH
+        else _SHORT_FUZZY_COVERAGE
+    )
+    return _chunk_coverage(formula, text) >= threshold
+
+
+def _neighbor_is_searchable(
+    neighbor: Block,
+    page_number: int | None,
+    neighbor_index: int,
+    index: int,
+) -> bool:
+    if neighbor.kind in {"formula", "figure", "table"}:
+        return False
+    if page_number is None or neighbor.page_number is None:
+        return True
+    if neighbor.page_number == page_number:
+        return True
+    return (
+        abs(neighbor.page_number - page_number) == 1
+        and abs(neighbor_index - index) <= _ADJACENT_PAGE_WINDOW
+    )
 
 
 def _is_duplicate_inline_formula(
@@ -257,19 +340,32 @@ def _is_duplicate_inline_formula(
         for part in formula_parts
     ]
     canonical_parts = [part for part in canonical_parts if part]
-    if not canonical_parts or any(len(part) > 80 for part in canonical_parts):
+    if not canonical_parts or any(
+        len(part) > _MAX_INLINE_FORMULA_LENGTH for part in canonical_parts
+    ):
         return False
-    start = max(0, index - 8)
-    end = min(len(blocks), index + 9)
-    for neighbor_index in range(start, end):
+    page_number = blocks[index].page_number
+    if page_number is None:
+        neighbor_indices = range(
+            max(0, index - 8),
+            min(len(blocks), index + 9),
+        )
+    else:
+        neighbor_indices = range(len(blocks))
+    for neighbor_index in neighbor_indices:
         if neighbor_index == index:
             continue
         neighbor = blocks[neighbor_index]
-        if neighbor.kind in {"formula", "figure", "table"}:
+        if not _neighbor_is_searchable(neighbor, page_number, neighbor_index, index):
             continue
         neighbor_text = neighbor.translated_text or neighbor.source_text or ""
+        if not neighbor_text:
+            continue
         canonical_neighbor = _canonical_math(neighbor_text)
-        if all(part in canonical_neighbor for part in canonical_parts):
+        if all(
+            _appears_in_text(part, canonical_neighbor)
+            for part in canonical_parts
+        ):
             return True
     return False
 
@@ -278,7 +374,7 @@ def _looks_like_sentence(text: str) -> bool:
     return text.endswith(("。", "！", "？", "；", ".", "!", "?", ";"))
 
 
-def _join_page_text(left: str, right: str) -> str:
+def join_continuation_text(left: str, right: str) -> str:
     left = left.rstrip()
     right = right.lstrip()
     if not left:
@@ -286,6 +382,13 @@ def _join_page_text(left: str, right: str) -> str:
     if not right:
         return left
     if left.endswith(("-", "‐", "‑")):
+        if right[0].islower():
+            return left[:-1] + right
+        return left + right
+    if left.endswith(("—", "–")):
+        first = right[0]
+        if first.islower() or "\u4e00" <= first <= "\u9fff":
+            return left.rstrip("—–") + right
         return left + right
     left_character = left[-1]
     right_character = right[0]
@@ -298,14 +401,38 @@ def _join_page_text(left: str, right: str) -> str:
     return f"{left} {right}"
 
 
-def _should_merge_page_continuation(previous: Block, current: Block) -> bool:
-    if previous.kind not in {"paragraph", "reference"}:
+def _has_continuation_boundary(previous_text: str, current_text: str) -> bool:
+    left = previous_text.rstrip()
+    right = current_text.lstrip()
+    if not left or not right:
         return False
-    if current.kind not in {"paragraph", "reference"}:
+    if left.endswith(("-", "‐", "‑", "—", "–")):
+        return True
+    left_character = left[-1]
+    right_character = right[0]
+    if left_character in ",:;" and (
+        right_character.islower() or "\u4e00" <= right_character <= "\u9fff"
+    ):
+        return True
+    if left_character.islower() and right_character.islower():
+        return True
+    return (
+        "\u4e00" <= left_character <= "\u9fff"
+        and "\u4e00" <= right_character <= "\u9fff"
+    )
+
+
+def should_merge_continuation(previous: Block, current: Block) -> bool:
+    if previous.kind != "paragraph":
+        return False
+    if current.kind != "paragraph":
         return False
     if previous.page_number is None or current.page_number is None:
         return False
-    if current.page_number != previous.page_number + 1:
+    if current.page_number not in {
+        previous.page_number,
+        previous.page_number + 1,
+    }:
         return False
     previous_text = (previous.translated_text or previous.source_text or "").strip()
     current_text = (current.translated_text or current.source_text or "").strip()
@@ -315,21 +442,29 @@ def _should_merge_page_continuation(previous: Block, current: Block) -> bool:
         return False
     if _NEW_BLOCK_PREFIX.match(current_text):
         return False
-    return True
+    return _has_continuation_boundary(previous_text, current_text)
 
 
 def _merge_page_continuations(blocks: list[Block]) -> list[Block]:
     merged: list[Block] = []
     for block in blocks:
-        if merged and _should_merge_page_continuation(merged[-1], block):
-            previous = merged[-1]
-            merged[-1] = Block(
+        merge_index: int | None = None
+        for index in range(len(merged) - 1, -1, -1):
+            candidate = merged[index]
+            if candidate.kind in {"title", "heading"}:
+                break
+            if should_merge_continuation(candidate, block):
+                merge_index = index
+                break
+        if merge_index is not None:
+            previous = merged[merge_index]
+            merged[merge_index] = Block(
                 kind=previous.kind,
-                source_text=_join_page_text(
+                source_text=join_continuation_text(
                     previous.source_text or "",
                     block.source_text or "",
                 ),
-                translated_text=_join_page_text(
+                translated_text=join_continuation_text(
                     previous.translated_text or "",
                     block.translated_text or "",
                 ),
@@ -369,6 +504,15 @@ def assemble_markdown(title: str, blocks: list[Block], asset_prefix: str) -> str
             continue
         display_block = _format_display_block(block)
         if display_block is not None:
+            if (
+                _is_math_display_block(block)
+                and _is_duplicate_inline_formula(
+                    blocks,
+                    block_index,
+                    _formula_body(block),
+                )
+            ):
+                continue
             sections.append(display_block)
             continue
         if block.kind in {"figure", "table"}:

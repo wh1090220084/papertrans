@@ -264,6 +264,30 @@ def test_table_is_ordered_before_right_side_notes():
     assert regions[1].text == "Right-side table notes"
 
 
+def test_two_column_body_is_ordered_left_before_right():
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("doc_title", [80, 40, 920, 100], "Paper title", 0),
+            _block("text", [80, 180, 470, 340], "Left top", 1),
+            _block("text", [530, 180, 920, 340], "Right top", 2),
+            _block("text", [80, 360, 470, 620], "Left bottom", 3),
+            _block("text", [530, 360, 920, 620], "Right bottom", 4),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.text for region in regions] == [
+        "Paper title",
+        "Left top",
+        "Left bottom",
+        "Right top",
+        "Right bottom",
+    ]
+
+
 def test_pp_structure_worker_can_avoid_modelscope_torch_import(monkeypatch):
     monkeypatch.delitem(sys.modules, "modelscope", raising=False)
 

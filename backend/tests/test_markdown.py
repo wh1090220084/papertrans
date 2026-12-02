@@ -77,6 +77,13 @@ def test_title_strips_table_and_tabular_environments():
     assert r"\begin{tabular}" not in markdown
 
 
+def test_title_strips_boxed_wrapper():
+    markdown = assemble_markdown(r"\boxed{CoEvo-RSI}", [], "")
+
+    assert markdown.startswith("# CoEvo-RSI")
+    assert r"\boxed" not in markdown
+
+
 def test_heading_strips_align_environment_and_text_style():
     markdown = assemble_markdown(
         "Paper",
@@ -135,6 +142,24 @@ def test_text_blocks_remove_latex_text_wrappers_and_stray_closing_brace():
     assert "https://github.com/Tencent-Hunyuan/Hy-MT3. 发布" in markdown
     assert r"\text{" not in markdown
     assert ".} 发布" not in markdown
+
+
+def test_text_blocks_remove_echoed_translation_instruction():
+    block = Block(
+        kind="paragraph",
+        source_text="Hello [1].",
+        translated_text=(
+            "你好 [1]。\n\n"
+            "必须原样保留所有 [[PT_...]] 占位标记，"
+            "不要删除、改写、翻译或调整顺序。"
+        ),
+        asset_path=None,
+    )
+
+    markdown = assemble_markdown("Paper", [block], "")
+
+    assert "你好 [1]。" in markdown
+    assert "必须原样保留" not in markdown
 
 
 def test_display_latex_arrays_become_display_math():
@@ -335,6 +360,134 @@ def test_skips_combined_lambda_formula_present_as_separate_inline_math():
     assert markdown.count(r"\lambda_{\mathrm{cls}}") == 1
 
 
+def test_skips_prime_notation_inline_formula_fragments():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text="We obtain pixel position p' and depth z'.",
+            translated_text="我们得到像素位置 $p'$ 和深度 $z'$。",
+            asset_path=None,
+            page_number=6,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$z^{\prime}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=6,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$\begin{array}{c} p ^ {\prime} \end{array}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=6,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\nz^{\\prime}\n$$" not in markdown
+    assert "p ^ {\\prime}" not in markdown
+    assert markdown.count("$z'$") == 1
+    assert markdown.count("$p'$") == 1
+
+
+def test_skips_short_formula_far_from_same_page_paragraph():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=r"We apply \(\mathcal{L}_{mqe}\) only to synthetic data.",
+            translated_text=r"我们仅将 \(\mathcal{L}_{mqe}\) 应用于合成数据。",
+            asset_path=None,
+            page_number=6,
+        ),
+        *[
+            Block(
+                kind="formula",
+                source_text=f"$$x_{{{index}}}$$",
+                translated_text=None,
+                asset_path=None,
+                page_number=6,
+            )
+            for index in range(10)
+        ],
+        Block(
+            kind="formula",
+            source_text=r"$$\mathcal{L}_{mqe}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=6,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\n\\mathcal{L}_{mqe}\n$$" not in markdown
+    assert markdown.count(r"\mathcal{L}_{mqe}") == 1
+
+
+def test_skips_inline_formulas_with_spacing_and_ellipsis_variants():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=(
+                r"The direction is \((v_{x},v_{y})\), "
+                r"\(v = [p_1,p_2,\ldots,p_n]\), "
+                r"\(M = \{v_{1},v_{2},\dots,v_{m}\}\), "
+                r"and \(M_{prior} = \{M_1,M_2,\dots,M_t\}\)."
+            ),
+            translated_text=(
+                r"方向为 \((v_{x},v_{y})\)，"
+                r"\(v = [p_1,p_2,\ldots,p_n]\)，"
+                r"\(M = \{v_{1},v_{2},\dots,v_{m}\}\)，"
+                r"以及 \(M_{prior} = \{M_1,M_2,\dots,M_t\}\)。"
+            ),
+            asset_path=None,
+            page_number=4,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$(v_{x},\,v_{y})$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=4,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$v\ =\ [p_1,p_2,\dots,p_n]$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=4,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$M\;=\;\{v_1,v_2,\ldots,v_m\}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=4,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$M_{prior}=\{M_1,M_2,\ldots,M_t\}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=4,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\n(v_{x}," not in markdown
+    assert "$$\nv\\ =" not in markdown
+    assert "$$\nM\\;" not in markdown
+    assert "$$\nM_{prior}=" not in markdown
+    assert markdown.count(r"(v_{x},v_{y})") == 1
+    assert markdown.count(r"[p_1,p_2,\ldots,p_n]") == 1
+    assert markdown.count(r"\{v_{1},v_{2},\dots,v_{m}\}") == 1
+    assert markdown.count(r"\{M_1,M_2,\dots,M_t\}") == 1
+
+
 def test_merges_paragraph_continued_on_next_page():
     blocks = [
         Block(
@@ -383,6 +536,51 @@ def test_merges_hyphenated_word_split_across_pages():
     assert "RT-\n\nDocLayout" not in markdown
 
 
+def test_merges_page_continuation_across_intervening_footnote():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text="The online HD map con-",
+            translated_text="在线高清地图构——",
+            asset_path=None,
+            page_number=1,
+        ),
+        Block(
+            kind="reference",
+            source_text="Corresponding author note.",
+            translated_text="通讯作者说明。",
+            asset_path=None,
+            page_number=1,
+        ),
+        Block(
+            kind="paragraph",
+            source_text="struction continues on the next page.",
+            translated_text="建在下一页继续。",
+            asset_path=None,
+            page_number=2,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+    source_markdown = assemble_markdown(
+        "Paper",
+        [
+            Block(
+                kind=block.kind,
+                source_text=block.source_text,
+                translated_text=None,
+                asset_path=block.asset_path,
+                page_number=block.page_number,
+            )
+            for block in blocks
+        ],
+        "",
+    )
+
+    assert "在线高清地图构建在下一页继续。" in markdown
+    assert "The online HD map construction continues on the next page." in source_markdown
+
+
 def test_does_not_merge_complete_sentence_across_pages():
     blocks = [
         Block(
@@ -427,6 +625,171 @@ def test_does_not_merge_into_new_table_paragraph():
     markdown = assemble_markdown("Paper", blocks, "")
 
     assert "该模型训练\n\n表1展示了结果。" in markdown
+
+
+def test_skips_inline_formula_on_following_page_after_paragraph_merge():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=(
+                r"Loss Function. We feed vector map to UVE and supervise with "
+                r"the mean euclidean distance: where \( P = \{(x_i, y_i)\}_{i=0}^k \) "
+                r"represents all points in \( M_{org} \), RMSE is the root mean "
+                r"square error."
+            ),
+            translated_text=(
+                r"损失函数。其中 \( P = \{(x_i, y_i)\}_{i=0}^k \) 表示 "
+                r"\( M_{org} \) 中的所有点，RMSE 为均方根误差。"
+            ),
+            asset_path=None,
+            page_number=4,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$P=\{(x_i,y_i)\}_{i=0}^k$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=5,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$M_{org}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=5,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\nP=" not in markdown
+    assert "$$\nM_{org}\n$$" not in markdown
+    assert markdown.count(r"P = \{(x_i, y_i)\}_{i=0}^k") == 1
+
+
+def test_skips_inline_formula_fragment_with_trailing_tokens():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=(
+                r"Let \(Q = \{q_{ij}\}_{i=0,j=0}^{m,n} = "
+                r"\{q_i^{ins} + q_j^{pt}\}_{i=0,j=0}^{m,n}\), then fuse them."
+            ),
+            translated_text=(
+                r"令 \(Q = \{q_{ij}\}_{i=0,j=0}^{m,n} = "
+                r"\{q_i^{ins} + q_j^{pt}\}_{i=0,j=0}^{m,n}\)，再进行融合。"
+            ),
+            asset_path=None,
+            page_number=5,
+        ),
+        Block(
+            kind="formula",
+            source_text=(
+                r"$$\{q_{i}^{ins} + q_{j}^{pt}\}_{i=0,j=0}^{m,n},\,q_{i}^{ins}$$"
+            ),
+            translated_text=None,
+            asset_path=None,
+            page_number=5,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\n\\{q_{i}^{ins}" not in markdown
+
+
+def test_skips_inline_formula_with_accent_macro_noise():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=r"We report average precision \(\mathrm{AP}_{\tau}\) per threshold.",
+            translated_text=r"我们报告每个阈值下的平均精度 \(\mathrm{AP}_{\tau}\)。",
+            asset_path=None,
+            page_number=5,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$\mathrm{\dot{A}P}_{\tau}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=5,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert r"\dot{A}P" not in markdown
+    assert markdown.count(r"\mathrm{AP}_{\tau}") == 1
+
+
+def test_skips_short_inline_formula_with_single_character_difference():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=r"\(TOP_{lt}\) and \(TOP_{lt}\) measure topology similarity.",
+            translated_text=r"\(TOP_{lt}\) 和 \(TOP_{lt}\) 衡量拓扑相似度。",
+            asset_path=None,
+            page_number=5,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$\begin{array}{c} TOP_{ll} \end{array}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=5,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "TOP_{ll}" not in markdown
+
+
+def test_skips_display_formula_in_paragraph_block_when_already_inline():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=r"The loss equals \[E = mc^2\] for every sample.",
+            translated_text=r"每个样本的损失都为 \(E = mc^2\)。",
+            asset_path=None,
+            page_number=3,
+        ),
+        Block(
+            kind="paragraph",
+            source_text=r"\[E = mc^2\]",
+            translated_text=None,
+            asset_path=None,
+            page_number=3,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\nE = mc^2\n$$" not in markdown
+    assert markdown.count("E = mc^2") == 1
+
+
+def test_keeps_distinct_short_display_formula_near_similar_inline_symbol():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=r"The classification weight \(L_{cls}\) is fixed.",
+            translated_text=r"分类权重 \(L_{cls}\) 固定不变。",
+            asset_path=None,
+            page_number=3,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$L_{box}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=3,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\nL_{box}\n$$" in markdown
 
 
 def test_sentence_like_heading_is_emitted_as_paragraph():

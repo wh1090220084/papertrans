@@ -20,6 +20,10 @@ class ProtectedText:
         return len(self.spans)
 
 
+class PlaceholderError(ValueError):
+    pass
+
+
 _PROTECTED_PATTERN = re.compile(
     r"(?P<display_latex>\\\[[\s\S]+?\\\])"
     r"|(?P<inline_latex>\\\([\s\S]+?\\\))"
@@ -31,9 +35,29 @@ _PROTECTED_PATTERN = re.compile(
     r"|(?P<url>https?://[^\s<>]+)",
     flags=re.IGNORECASE,
 )
+_TEXT_ONLY_DISPLAY_LATEX = re.compile(
+    r"\\\[\s*\\text\s*\{([^{}]*)\}\s*\\\]"
+)
+_TEXT_ONLY_DISPLAY_DOLLARS = re.compile(
+    r"\$\$\s*\\text\s*\{([^{}]*)\}\s*\$\$"
+)
+_PROMPT_ECHO = re.compile(
+    r"\s*必须原样保留所有\s*[\[【]{1,2}\s*PT_\.\.\.\s*[\]】]{1,2}\s*占位标记，"
+    r"\s*(?:不要|不得|不能|请勿)删除、改写、翻译或调整顺序。?\s*"
+)
+
+
+def unwrap_text_only_latex(text: str) -> str:
+    unwrapped = _TEXT_ONLY_DISPLAY_LATEX.sub(r"\1", text)
+    return _TEXT_ONLY_DISPLAY_DOLLARS.sub(r"\1", unwrapped)
+
+
+def strip_prompt_echo(text: str) -> str:
+    return _PROMPT_ECHO.sub("", text).strip()
 
 
 def protect_spans(text: str) -> ProtectedText:
+    text = unwrap_text_only_latex(text)
     nonce = secrets.token_hex(8)
     while f"[[PT_{nonce}_" in text:
         nonce = secrets.token_hex(8)
@@ -53,7 +77,27 @@ def restore_spans(text: str, protected: ProtectedText) -> str:
     restored = text
     for span in protected.spans:
         count = restored.count(span.placeholder)
+        if count == 0:
+            variant = _placeholder_variant_pattern(span.placeholder)
+            matches = variant.findall(restored)
+            if len(matches) == 1:
+                restored = variant.sub(span.original, restored, count=1)
+                continue
+            count = len(matches)
         if count != 1:
-            raise ValueError(f"Protected placeholder {span.placeholder} occurred {count} times")
+            raise PlaceholderError(
+                f"Protected placeholder {span.placeholder} occurred {count} times"
+            )
         restored = restored.replace(span.placeholder, span.original)
     return restored
+
+
+def _placeholder_variant_pattern(placeholder: str) -> re.Pattern[str]:
+    match = re.fullmatch(r"\[\[PT_([0-9a-f]+)_(\d{4})\]\]", placeholder)
+    if match is None:
+        return re.compile(re.escape(placeholder))
+    nonce, index = match.groups()
+    return re.compile(
+        rf"[\[【]\s*[\[【]?\s*PT\s*_\s*{nonce}\s*_\s*{index}"
+        rf"\s*[\]】]\s*[\]】]?"
+    )

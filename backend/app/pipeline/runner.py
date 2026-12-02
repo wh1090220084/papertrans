@@ -27,18 +27,24 @@ from app.pipeline.equations import (
 from app.pipeline.ingestion import IngestionError, IngestionService
 from app.pipeline.markdown import (
     assemble_markdown,
+    join_continuation_text,
     normalize_formula_markdown,
     normalize_heading_text,
+    should_merge_continuation,
 )
 from app.pipeline.models import LayoutRegion, RenderedPage
 from app.pipeline.ocr import XiaomiOcrEngine
 from app.pipeline.pdf import PdfRenderer
 from app.pipeline.pp_structure import PPStructureV3Analyzer
+from app.pipeline.protect import unwrap_text_only_latex
 from app.pipeline.translator import HyMtTranslator, TranslationEngine
 from app.schemas.language import Language
 
 StageCallback = Callable[[str, int], None]
 _MARKDOWN_HEADING_PREFIX = re.compile(r"^\s{0,3}#{1,6}\s*")
+_TIKZ_BLOCK = re.compile(
+    r"^\s*\\begin\{tikzpicture\}[\s\S]*\\end\{tikzpicture\}\s*$"
+)
 
 
 def _empty_stage(_status: str, _progress: int) -> None:
@@ -146,6 +152,7 @@ class PaperTranslationPipeline:
             equation_numbers,
             on_stage,
         )
+        records = self._merge_source_continuations(records)
         self._release_ocr_models()
 
         translated_records: list[tuple[TranslationBlock, Block]] = []
@@ -307,11 +314,95 @@ class PaperTranslationPipeline:
                 if (
                     prior_source == record.source_text
                     and prior_translation
+                    and self._translation_is_reusable(
+                        record.source_text,
+                        prior_translation,
+                    )
                 ):
                     record.translated_text = prior_translation
                 record.translation_id = translation_id
                 session.add(record)
             session.commit()
+
+    def _merge_source_continuations(
+        self,
+        records: list[tuple[TranslationBlock, Block]],
+    ) -> list[tuple[TranslationBlock, Block]]:
+        merged: list[tuple[TranslationBlock, Block]] = []
+        changed_ids: set[str] = set()
+        deleted_ids: set[str] = set()
+        for record, block in records:
+            current_block = Block(
+                kind=block.kind,
+                source_text=block.source_text,
+                translated_text=None,
+                asset_path=block.asset_path,
+                page_number=block.page_number,
+            )
+            merge_index: int | None = None
+            for index in range(len(merged) - 1, -1, -1):
+                previous_record, previous_block = merged[index]
+                if previous_record.kind in {"title", "heading"}:
+                    break
+                if should_merge_continuation(previous_block, current_block):
+                    merge_index = index
+                    break
+            if merge_index is None:
+                merged.append((record, current_block))
+                continue
+
+            previous_record, previous_block = merged[merge_index]
+            source_text = join_continuation_text(
+                previous_block.source_text or "",
+                current_block.source_text or "",
+            )
+            previous_record.source_text = source_text
+            previous_record.translated_text = None
+            merged[merge_index] = (
+                previous_record,
+                Block(
+                    kind=previous_block.kind,
+                    source_text=source_text,
+                    translated_text=None,
+                    asset_path=previous_block.asset_path,
+                    page_number=previous_block.page_number,
+                ),
+            )
+            if previous_record.id is not None:
+                changed_ids.add(previous_record.id)
+            if record.id is not None:
+                deleted_ids.add(record.id)
+
+        if changed_ids or deleted_ids:
+            with self.session_factory() as session:
+                for record_id in changed_ids:
+                    stored = session.get(TranslationBlock, record_id)
+                    matching = next(
+                        record
+                        for record, _block in merged
+                        if record.id == record_id
+                    )
+                    if stored is not None:
+                        stored.source_text = matching.source_text
+                        stored.translated_text = None
+                for record_id in deleted_ids:
+                    stored = session.get(TranslationBlock, record_id)
+                    if stored is not None:
+                        session.delete(stored)
+                session.commit()
+        return merged
+
+    @staticmethod
+    def _translation_is_reusable(
+        source_text: str | None,
+        translated_text: str | None,
+    ) -> bool:
+        if not translated_text:
+            return False
+        if source_text and translated_text.strip() == source_text.strip():
+            if unwrap_text_only_latex(source_text) != source_text:
+                return False
+        return True
 
     def _save_translated_block(self, record: TranslationBlock) -> None:
         with self.session_factory() as session:
@@ -489,7 +580,22 @@ class PaperTranslationPipeline:
                 )
             else:
                 source_text = texts_by_order[order]
-                if kind == "formula":
+                if (
+                    kind == "paragraph"
+                    and source_text
+                    and _TIKZ_BLOCK.fullmatch(source_text)
+                ):
+                    kind = "figure"
+                    source_text = None
+                    asset_rel = self._save_region_crop(
+                        page.image_path,
+                        region,
+                        assets_dir,
+                        page.page_number,
+                        order,
+                        "figure",
+                    )
+                elif kind == "formula":
                     equation = match_equation_number(
                         region.bbox,
                         [

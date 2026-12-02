@@ -31,6 +31,15 @@ def test_protects_latex_delimited_inline_and_display_formulas():
     assert restore_spans(protected.text, protected) == text
 
 
+def test_text_only_display_latex_is_unwrapped_before_protection():
+    protected = protect_spans(
+        r"\[\text{Another line of work takes inspiration from 3D reconstruction.}\]"
+    )
+
+    assert protected.placeholder_count == 0
+    assert protected.text == "Another line of work takes inspiration from 3D reconstruction."
+
+
 def test_restore_rejects_missing_or_duplicated_placeholders():
     protected = protect_spans("See [1].")
     placeholder = protected.spans[0].placeholder
@@ -39,6 +48,14 @@ def test_restore_rejects_missing_or_duplicated_placeholders():
         restore_spans("No marker", protected)
     with pytest.raises(ValueError):
         restore_spans(f"{placeholder} {placeholder}", protected)
+
+
+def test_restore_accepts_unique_single_bracket_placeholder_variant():
+    protected = protect_spans("See [1].")
+    placeholder = protected.spans[0].placeholder
+    variant = placeholder.replace("[[", "[").replace("]]", "]")
+
+    assert restore_spans(f"See {variant}.", protected) == "See [1]."
 
 
 def test_placeholders_are_not_reused_between_calls():

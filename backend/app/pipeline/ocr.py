@@ -8,8 +8,7 @@ from PIL import Image, ImageDraw
 from app.pipeline.models import LayoutRegion, LocalModelError, RenderedPage
 
 _TEXT_PROMPT = (
-    "Extract all visible text from this document region in natural reading order. "
-    "Represent mathematical formulas as LaTeX. Return only the extracted content."
+    "Extract the text in the image."
 )
 _FORMULA_PROMPT = (
     "Extract the mathematical formula as LaTeX only. "
@@ -51,7 +50,7 @@ def crop_region_for_ocr(
 
 
 class XiaomiOcrEngine:
-    cache_version = "xiaomi-ocr-v2"
+    cache_version = "xiaomi-ocr-v3"
 
     def __init__(
         self,

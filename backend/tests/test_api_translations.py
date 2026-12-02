@@ -1,3 +1,5 @@
+import pytest
+
 from app.models import Translation
 
 
@@ -70,6 +72,53 @@ def test_retry_failed_translation_requeues_it(client):
     assert retried.status_code == 202
     assert retried.json()["status"] == "queued"
     assert retried.json()["error_message"] is None
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed"])
+def test_delete_finished_translation_removes_record_and_files(
+    client,
+    terminal_status: str,
+):
+    created = _create_url_translation(client).json()
+    paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    (paper_dir / "translated.md").write_text("# 完成", encoding="utf-8")
+    with client.app.state.session_factory() as session:
+        stored = session.get(Translation, created["id"])
+        stored.status = terminal_status
+        session.commit()
+
+    response = client.delete(f"/api/translations/{created['id']}")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert not paper_dir.exists()
+    assert client.get(f"/api/translations/{created['id']}").status_code == 404
+    with client.app.state.session_factory() as session:
+        assert session.get(Translation, created["id"]) is None
+
+
+def test_delete_active_translation_is_rejected(client):
+    created = _create_url_translation(client).json()
+    paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
+    paper_dir.mkdir(parents=True)
+    source = paper_dir / "source.pdf"
+    source.write_bytes(b"%PDF-1.7")
+
+    response = client.delete(f"/api/translations/{created['id']}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "translation_not_deletable"
+    assert source.is_file()
+    assert client.get(f"/api/translations/{created['id']}").status_code == 200
+
+
+def test_delete_unknown_translation_returns_not_found(client):
+    response = client.delete("/api/translations/missing")
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "translation_not_found"
 
 
 def test_upload_creates_managed_source_pdf(client):

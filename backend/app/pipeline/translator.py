@@ -1,9 +1,16 @@
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
 from app.schemas.language import Language
-from app.pipeline.protect import protect_spans, restore_spans
+from app.pipeline.protect import (
+    PlaceholderError,
+    ProtectedText,
+    protect_spans,
+    restore_spans,
+    strip_prompt_echo,
+)
 
 
 class TranslationError(RuntimeError):
@@ -15,10 +22,16 @@ class Translator(Protocol):
 
 
 def build_translation_prompt(source_text: str, target: Language) -> str:
-    return (
+    instruction = (
         f"将以下文本翻译为{target.zh_name}，注意只需要输出翻译后的结果，不要额外解释：\n\n"
-        f"{source_text}"
     )
+    if "[[PT_" in source_text:
+        instruction += (
+            "必须原样保留所有 [[PT_...]] 占位标记，"
+            "不要删除、改写、翻译或调整顺序。"
+            "\n\n"
+        )
+    return instruction + source_text
 
 
 class FakeTranslator:
@@ -130,13 +143,58 @@ class TranslationEngine:
 
     def translate_block(self, source_text: str, target: Language) -> str:
         protected = protect_spans(source_text)
-        translated_parts: list[str] = []
         try:
-            for part in _split_text(protected.text, self.max_chars):
-                translated_parts.append(self._translate(part, target).strip())
-            translated = "\n".join(part for part in translated_parts if part)
-            return restore_spans(translated, protected)
+            try:
+                return self._translate_protected(protected, target)
+            except PlaceholderError:
+                try:
+                    return self._translate_protected(protected, target)
+                except PlaceholderError:
+                    translated = self._translate_segments(protected, target)
+                    return restore_spans(translated, protected)
         except TranslationError:
             raise
         except Exception as exc:
             raise TranslationError(f"translation failed: {exc}") from exc
+
+    def _translate_protected(
+        self,
+        protected: ProtectedText,
+        target: Language,
+    ) -> str:
+        translated_parts = [
+            self._translate(part, target).strip()
+            for part in _split_text(protected.text, self.max_chars)
+        ]
+        translated = strip_prompt_echo(
+            "\n".join(part for part in translated_parts if part)
+        )
+        return restore_spans(translated, protected)
+
+    def _translate_segments(
+        self,
+        protected: ProtectedText,
+        target: Language,
+    ) -> str:
+        placeholders = {span.placeholder for span in protected.spans}
+        pattern = re.compile(
+            "(" + "|".join(re.escape(placeholder) for placeholder in placeholders) + ")"
+        )
+        output: list[str] = []
+        for piece in pattern.split(protected.text):
+            if not piece:
+                continue
+            if piece in placeholders:
+                output.append(piece)
+                continue
+            leading = piece[0].isspace()
+            trailing = piece[-1].isspace()
+            core = piece.strip()
+            if not core:
+                output.append(piece)
+                continue
+            translated = self._translate(core, target).strip()
+            output.append(
+                (" " if leading else "") + translated + (" " if trailing else "")
+            )
+        return "".join(output).strip()

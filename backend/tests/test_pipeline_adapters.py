@@ -181,6 +181,27 @@ def test_xiaomi_ocr_preserves_region_order(tmp_path: Path):
     ]
 
 
+def test_xiaomi_ocr_uses_documented_text_prompt(tmp_path: Path):
+    model_dir = tmp_path / "prompt-model"
+    model_dir.mkdir()
+    page_path = tmp_path / "page.png"
+    Image.new("RGB", (100, 100), "white").save(page_path)
+    prompts: list[str] = []
+
+    class PromptOcr(XiaomiOcrEngine):
+        def _generate_batch(self, _crop_paths, prompt):
+            prompts.append(prompt)
+            return ["Extracted title"]
+
+    ocr = PromptOcr(model_dir, batch_size=1)
+
+    assert ocr.recognize_many(
+        page_path,
+        [LayoutRegion("title", (0, 0, 100, 100), 1.0)],
+    ) == ["Extracted title"]
+    assert prompts == ["Extract the text in the image."]
+
+
 def test_xiaomi_ocr_falls_back_to_single_region_after_batch_error(
     tmp_path: Path,
 ):

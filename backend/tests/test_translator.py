@@ -55,20 +55,88 @@ def test_builds_official_translation_prompt():
     assert "只需要输出翻译后的结果" in prompt
 
 
+def test_marker_instruction_is_before_source_text():
+    source_text = "Hello [[PT_1234567890abcdef_0000]]"
+    prompt = build_translation_prompt(source_text, get_language("vi"))
+
+    assert prompt.index("必须原样保留") < prompt.index(source_text)
+
+
 def test_translation_engine_restores_citation_marker():
     engine = TranslationEngine(FakeTranslator())
     assert engine.translate_block("Hello [1]", get_language("vi")) == "Xin chào [1]"
 
 
-def test_translation_engine_rejects_lost_placeholder():
+def test_translation_engine_translates_text_only_display_latex():
+    engine = TranslationEngine(FakeTranslator())
+
+    result = engine.translate_block(
+        r"\[\text{Hello from text-only display math}\]",
+        get_language("vi"),
+    )
+
+    assert result == "Xin chào from text-only display math"
+
+
+def test_translation_engine_preserves_placeholder_through_segment_fallback():
     engine = TranslationEngine(lambda _text, _target: "Dropped")
-    with pytest.raises(TranslationError):
-        engine.translate_block("Hello [1]", get_language("vi"))
+
+    assert engine.translate_block("Hello [1]", get_language("vi")) == "Dropped [1]"
+
+
+def test_translation_engine_retries_after_lost_placeholder():
+    class RetryTranslator:
+        def __init__(self):
+            self.calls = 0
+
+        def translate(self, text, _target):
+            self.calls += 1
+            if self.calls == 1:
+                return "Dropped"
+            return text
+
+    translator = RetryTranslator()
+    engine = TranslationEngine(translator)
+
+    assert engine.translate_block("Hello [1]", get_language("vi")) == "Hello [1]"
+    assert translator.calls == 2
+
+
+def test_translation_engine_falls_back_to_segment_translation():
+    class DroppingTranslator:
+        def __init__(self):
+            self.calls = 0
+
+        def translate(self, text, _target):
+            self.calls += 1
+            if "[[PT_" in text:
+                return "Placeholder was removed"
+            return f"translated:{text}"
+
+    translator = DroppingTranslator()
+    engine = TranslationEngine(translator)
+
+    result = engine.translate_block("Hello [1] world", get_language("vi"))
+
+    assert result == "translated:Hello [1] translated:world"
+    assert translator.calls >= 4
 
 
 def test_translation_engine_survives_model_underscore_normalization():
     engine = TranslationEngine(
         lambda text, _target: text.replace("__", "_")
+    )
+
+    assert engine.translate_block("Hello [1]", get_language("vi")) == "Hello [1]"
+
+
+def test_translation_engine_removes_echoed_marker_instruction():
+    engine = TranslationEngine(
+        lambda text, _target: (
+            text
+            + "\n\n必须原样保留所有 [[PT_...]] 占位标记，"
+            "不要删除、改写、翻译或调整顺序。"
+        )
     )
 
     assert engine.translate_block("Hello [1]", get_language("vi")) == "Hello [1]"

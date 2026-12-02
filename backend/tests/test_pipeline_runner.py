@@ -92,6 +92,86 @@ def test_pipeline_writes_translated_markdown_and_preserves_image_regions(client,
     )
 
 
+def test_pipeline_translates_continuation_once_after_joining_pages(
+    client,
+    tmp_path: Path,
+):
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        translation = Translation(
+            title="Continuation paper",
+            source_kind="upload",
+            source_value="continuation.pdf",
+            source_pdf_path="source.pdf",
+            target_language_code="zh",
+            target_language_name_zh="Chinese",
+            target_language_name_en="Chinese",
+            status="rendering",
+        )
+        session.add(translation)
+        session.commit()
+        translation_id = translation.id
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / translation_id
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    page_paths = [tmp_path / "page-1.png", tmp_path / "page-2.png"]
+    for page_path in page_paths:
+        Image.new("RGB", (200, 120), "white").save(page_path)
+
+    class ContinuationRenderer:
+        def render(self, _pdf_path, _output_dir):
+            return [
+                RenderedPage(1, page_paths[0], 200, 120, ""),
+                RenderedPage(2, page_paths[1], 200, 120, ""),
+            ]
+
+    class ContinuationLayout:
+        cache_version = "continuation-layout-v1"
+
+        def detect(self, _page):
+            return [LayoutRegion("text", (0, 0, 200, 120), 1.0)]
+
+        def unload(self):
+            pass
+
+    class ContinuationOcr:
+        cache_version = "continuation-ocr-v1"
+
+        def recognize(self, _page_image, _region, *, page=None, exclude_bboxes=()):
+            if page.page_number == 1:
+                return "The online HD map con-"
+            return "struction continues."
+
+        def unload(self):
+            pass
+
+    class RecordingTranslator:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def translate(self, text, _target):
+            self.calls.append(text)
+            return f"译:{text}"
+
+    translator = RecordingTranslator()
+    pipeline = PaperTranslationPipeline(
+        session_factory=session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=ContinuationRenderer(),
+        layout_detector=ContinuationLayout(),
+        ocr_engine=ContinuationOcr(),
+        translator=TranslationEngine(translator),
+    )
+
+    pipeline.run(translation_id)
+
+    assert translator.calls == ["The online HD map construction continues."]
+    markdown = (paper_dir / "translated.md").read_text(encoding="utf-8")
+    assert "译:The online HD map construction continues." in markdown
+
+
 def test_pipeline_fails_when_required_ocr_raises(client, tmp_path: Path):
     session_factory = client.app.state.session_factory
     with session_factory() as session:
@@ -220,6 +300,113 @@ def test_pipeline_uses_xiaomi_ocr_instead_of_layout_text(client, tmp_path: Path)
     markdown = (paper_dir / "translated.md").read_text(encoding="utf-8")
     assert "Xiaomi recognized text" in markdown
     assert "PP stale text" not in markdown
+
+
+def test_pipeline_converts_tikz_block_to_figure_crop(client, tmp_path: Path):
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        translation = Translation(
+            title="TikZ diagram paper",
+            source_kind="upload",
+            source_value="tikz.pdf",
+            source_pdf_path="source.pdf",
+            target_language_code="zh",
+            target_language_name_zh="Chinese",
+            target_language_name_en="Chinese",
+            status="rendering",
+        )
+        session.add(translation)
+        session.commit()
+        translation_id = translation.id
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / translation_id
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    page_path = tmp_path / "tikz-page.png"
+    Image.new("RGB", (200, 120), "white").save(page_path)
+    tikz = "\n".join(
+        [
+            r"\begin{tikzpicture}[scale=0.5]",
+            r"\draw[thick,->] (0,0) -- (10,0) node[right] {$x$};",
+            r"\end{tikzpicture}",
+        ]
+    )
+
+    class TikzRenderer:
+        def render(self, _pdf_path, _output_dir):
+            return [RenderedPage(1, page_path, 200, 120, "")]
+
+    class TikzLayout:
+        cache_version = "tikz-layout-v1"
+
+        def detect(self, _page):
+            return [LayoutRegion("text", (0, 0, 200, 120), 1.0)]
+
+        def unload(self):
+            pass
+
+    class TikzOcr:
+        cache_version = "tikz-ocr-v1"
+
+        def recognize(self, _page_image, _region, *, page=None, exclude_bboxes=()):
+            return tikz
+
+        def unload(self):
+            pass
+
+    pipeline = PaperTranslationPipeline(
+        session_factory=session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=TikzRenderer(),
+        layout_detector=TikzLayout(),
+        ocr_engine=TikzOcr(),
+        translator=TranslationEngine(FakeTranslator()),
+    )
+
+    pipeline.run(translation_id)
+
+    markdown = (paper_dir / "translated.md").read_text(encoding="utf-8")
+    assert "![Figure](assets/page-0001-figure-0000.png)" in markdown
+    assert r"\begin{tikzpicture}" not in markdown
+    assert (paper_dir / "assets" / "page-0001-figure-0000.png").is_file()
+
+
+def test_prepare_page_keeps_tikz_hallucination_in_title_region(client, tmp_path: Path):
+    page_path = tmp_path / "title-page.png"
+    Image.new("RGB", (200, 120), "white").save(page_path)
+    tikz = r"\begin{tikzpicture}\end{tikzpicture}"
+
+    class TikzOcr:
+        def recognize(self, _page_image, _region, *, page=None, exclude_bboxes=()):
+            return tikz
+
+    pipeline = PaperTranslationPipeline(
+        session_factory=client.app.state.session_factory,
+        data_dir=tmp_path,
+        project_root=tmp_path,
+        renderer=object(),
+        layout_detector=object(),
+        ocr_engine=TikzOcr(),
+        translator=TranslationEngine(FakeTranslator()),
+    )
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+
+    records = pipeline._prepare_page(
+        RenderedPage(1, page_path, 200, 120, ""),
+        [LayoutRegion("title", (0, 0, 200, 120), 1.0)],
+        assets_dir,
+        tmp_path / "ocr",
+        "title-cache-key",
+        [],
+    )
+
+    record, block = records[0]
+    assert record.kind == "title"
+    assert record.asset_path is None
+    assert block.kind == "title"
+    assert block.asset_path is None
 
 
 def test_pipeline_attaches_pdf_equation_number_to_formula(client, tmp_path: Path):
@@ -651,6 +838,93 @@ def test_pipeline_persists_translated_blocks_for_retry(client, tmp_path: Path):
 
     assert "First" not in translator.calls
     assert translator.calls == ["Second"]
+
+
+def test_pipeline_retranslates_untranslated_text_only_display_copy(
+    client,
+    tmp_path: Path,
+):
+    session_factory = client.app.state.session_factory
+    source_text = r"\[\text{Hello from text-only display math}\]"
+    with session_factory() as session:
+        translation = Translation(
+            title="Text-only display retry",
+            source_kind="upload",
+            source_value="display-retry.pdf",
+            source_pdf_path="source.pdf",
+            target_language_code="zh",
+            target_language_name_zh="Chinese",
+            target_language_name_en="Chinese",
+            status="rendering",
+        )
+        session.add(translation)
+        session.flush()
+        translation_id = translation.id
+        session.add(
+            TranslationBlock(
+                translation_id=translation_id,
+                page_number=1,
+                reading_order=0,
+                kind="paragraph",
+                source_text=source_text,
+                translated_text=source_text,
+            )
+        )
+        session.commit()
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / translation_id
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    page_path = tmp_path / "display-retry.png"
+    Image.new("RGB", (100, 100), "white").save(page_path)
+
+    class DisplayRenderer:
+        def render(self, _pdf_path, _output_dir):
+            return [RenderedPage(1, page_path, 100, 100, "")]
+
+    class DisplayLayout:
+        cache_version = "display-retry-layout-v1"
+
+        def detect(self, _page):
+            return [LayoutRegion("text", (0, 0, 100, 100), 1.0)]
+
+        def unload(self):
+            pass
+
+    class DisplayOcr:
+        cache_version = "display-retry-ocr-v1"
+
+        def recognize(self, _page_image, _region, *, page=None, exclude_bboxes=()):
+            return source_text
+
+        def unload(self):
+            pass
+
+    class DisplayTranslator:
+        def translate(self, text, _target):
+            assert text == "Hello from text-only display math"
+            return "来自纯文本显示公式的问候"
+
+    pipeline = PaperTranslationPipeline(
+        session_factory=session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=DisplayRenderer(),
+        layout_detector=DisplayLayout(),
+        ocr_engine=DisplayOcr(),
+        translator=TranslationEngine(DisplayTranslator()),
+    )
+
+    pipeline.run(translation_id)
+
+    with session_factory() as session:
+        stored = session.scalars(
+            select(TranslationBlock).where(
+                TranslationBlock.translation_id == translation_id
+            )
+        ).one()
+
+    assert stored.translated_text == "来自纯文本显示公式的问候"
 
 
 def test_pipeline_defaults_to_pp_structure_gpu(client, tmp_path: Path, monkeypatch):

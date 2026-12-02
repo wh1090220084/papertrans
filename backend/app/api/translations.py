@@ -1,3 +1,4 @@
+import shutil
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
@@ -191,6 +192,34 @@ def retry_translation(translation_id: str, session: Session = Depends(get_sessio
     session.commit()
     session.refresh(translation)
     return translation
+
+
+@router.delete("/{translation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_translation(
+    translation_id: str,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> FastAPIResponse:
+    translation = session.get(Translation, translation_id)
+    if translation is None:
+        raise _error(404, "translation_not_found", "论文记录不存在")
+    if translation.status not in {"completed", "failed"}:
+        raise _error(
+            409,
+            "translation_not_deletable",
+            "只有已完成或失败的论文可以删除",
+        )
+
+    papers_root = (request.app.state.settings.data_dir / "papers").resolve()
+    paper_dir = (papers_root / translation.id).resolve()
+    if not paper_dir.is_relative_to(papers_root):
+        raise _error(500, "invalid_translation_path", "论文目录无效")
+    if paper_dir.exists():
+        shutil.rmtree(paper_dir)
+
+    session.delete(translation)
+    session.commit()
+    return FastAPIResponse(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{translation_id}/source.pdf")
