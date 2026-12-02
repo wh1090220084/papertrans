@@ -7,6 +7,106 @@ PaperTrans 是一个面向学术论文的本地翻译工作台。它可以接收
 平台优先考虑本地部署和可恢复处理：PDF 渲染、版面分析、OCR 和翻译结果都会
 按阶段保存。失败重试时不会从头重做所有任务。
 
+![论文库与新建任务](assets/readme/library.png)
+
+左侧是自定义节点，可以按课题把论文归类；中间是任务列表和新建任务面板，支持
+论文链接、上传 PDF、服务器本机路径三种输入，目标语言可在 Hy-MT3 支持的 102
+种语言里搜索。
+
+## 为什么不是“直接翻译 PDF”
+
+通用的 PDF 翻译工具通常把整页当成一张图或一段流式文本处理，结果往往是双栏
+被读成一行、公式变成乱码、图表被拼进正文。PaperTrans 反过来做：**先把页面拆
+成带类型的区域，再按区域识别和翻译，最后重新排版成 Markdown**。
+
+这样做的直接好处：
+
+- 公式以 LaTeX 保存，译文里仍然是可检索、可复制的数学表达式，而不是截图。
+- 图片和表格保持原始裁切，位置由阅读顺序决定，不受段落长短影响。
+- 双栏论文先读左栏再读右栏，被页面切断的句子会自动接回去。
+- 译文是纯 Markdown，可以继续编辑、进 Git、贴进任何 Markdown 编辑器。
+
+## 版面分析长什么样
+
+![页面图片与版面检测结果](assets/readme/layout-detection.png)
+
+左边是渲染出来的页面图片，右边是版面检测结果：每个区域都带类别（正文、标题、
+图片、表格、公式）和置信度。平台据此决定谁进翻译、谁要裁图、谁按公式处理：
+
+- 正文、标题、摘要进入 OCR → 翻译流水线。
+- 图片、表格整块裁切保存为 PNG，不参与翻译。
+- 公式区域单独识别为 LaTeX；正文里的行内公式和单独成块的公式会做去重，
+  避免同一段公式既在段落里出现一次、又单独占一行。
+
+## 译文长什么样
+
+原文（OCR 结果，公式已还原为 LaTeX）：
+
+```text
+For methods based on learnable query \(Q\), such as the vectorized model
+MapTR series (Liao et al. 2023b), we propose HPQuery of three operations:
+addition, replacement, and concatenation, as shown in Figure 4 right.
+Specifically, \(Q\) is typically composed of two parts,
+\(Q = \{q_{ij}\}_{i=0,j=0}^{m,n} = \{q_i^{ins} + q_j^{pt}\}_{i=0,j=0}^{m,n}\),
+\(q_i^{ins}\) and \(q_i^{pt}\) representing the learnable queries at the
+instance-level and point-level respectively.
+```
+
+译文（Markdown，公式保留为 `$...$` 和 `$$...$$`）：
+
+```markdown
+对于基于可学习查询 $Q$ 的方法，例如向量化模型 MapTR 系列（Liao et al.
+2023b），我们提出由加法、替换和连接三种操作构成的 HPQuery，如图 4 右所示。
+具体而言，$Q$ 通常由两部分组成，
+$Q = \{q_{ij}\}_{i=0,j=0}^{m,n} = \{q_i^{ins} + q_j^{pt}\}_{i=0,j=0}^{m,n}$、
+$q_i^{ins}$ 和 $q_i^{pt}$ 分别表示实例级和点级的可学习查询。
+
+$$
+q_{ij}^* = concat[ q_i^{ins}, \, f_i^{ins} ] + concat[ q_j^{pt}, \, f_j^{pt} ]. \tag{10}
+$$
+```
+
+前端用 `react-markdown` + `remark-math` + `rehype-katex` 渲染，行间公式带编号，
+和论文里的编号保持一致：
+
+![译文阅读界面](assets/readme/reader.png)
+
+## 处理流程
+
+![处理管线](assets/readme/pipeline.png)
+
+<!-- 管线图源文件：assets/readme/pipeline.svg，改完重新导出 pipeline.png 即可 -->
+
+| 阶段 | 做什么 | 产物 |
+| --- | --- | --- |
+| 输入 | 链接直下、上传 PDF，或读取服务器本机路径；校验后落到论文目录 | `source.pdf` |
+| 页面渲染 | PDF 拆成逐页 PNG，后续识别都在图片上完成 | `rendered/page-0001.png` |
+| 版面分析 | PP-StructureV3 标出标题、段落、图片、表格、公式，并给出阅读顺序 | `analysis/layout.json` |
+| 区域 OCR | Xiaomi-OCR-0 按区域批量识别，公式直接输出 LaTeX | `analysis/ocr/page-0001.json` |
+| 占位符保护 | 公式、引用编号、URL、DOI、代码标识符先换成占位标记 | 内存中的块文本 |
+| 逐块翻译 | Hy-MT3-7B 按块翻译，块级结果即时落库 | `translation_blocks` 表 |
+| 汇总排版 | 左栏→右栏排序、跨页续写合并、公式去重、标题规范化 | `translated.md` + `assets/` |
+| 阅读与导出 | 原文/译文/并排三种模式；导出 Markdown 与图片资源 | 浏览器 / 下载 |
+
+每个阶段都会落盘，缓存键由源 PDF 指纹、渲染参数、版面/OCR 版本和页面内容
+共同决定：命中就跳过，只有缺失或版本变化的阶段才会重算。服务重启时，未完成
+的任务会自动回到队列。
+
+## 几个容易踩坑的处理
+
+论文 PDF 有几类“看起来没问题、翻出来却是错的”情况，平台里做了针对性处理：
+
+- **双栏顺序**：按栏切分再按纵坐标排序，横跨两栏的图片/表格单独按位置插入，
+  避免右栏内容被插到左栏句子中间。
+- **跨页续写**：上一页结尾没有句号、下一页以连字符或小写字母开头时合并成一个
+  段落，因此 `con-` + `struction` 这类断词只翻译一次。
+- **行内公式去重**：版面检测常把段落里的行内公式单独框出来，导致同一公式既在
+  段落里、又单独占一行。汇总阶段会把“内容已经在相邻段落里出现过”的公式块丢弃，
+  并容忍 OCR 噪声（如 `\dot{A}P` vs `AP`）。
+- **占位符保护**：不可翻译的片段先替换成 `[[PT_<nonce>_0000]]`；译文里占位符
+  数量不对会直接报错重试，而不是悄悄丢公式。
+- **表格与图片**：只裁图不重排，保证图表内容和原文像素一致。
+
 ## 功能概览
 
 - 支持论文 URL、PDF 上传和服务器本机路径三种输入方式。
@@ -19,38 +119,7 @@ PaperTrans 是一个面向学术论文的本地翻译工作台。它可以接收
 - 支持自定义节点、拖拽归类和 Markdown 资源导出。
 - 保存每个处理阶段，支持失败重试和缓存复用。
 
-## 处理流程
-
-```text
-URL / 上传 / 本机路径
-          |
-          v
-      保存 source.pdf
-          |
-          v
-      PDF 转页面图片
-          |
-          v
-      PP-StructureV3
-       版面区域分析
-          |
-          v
-      Xiaomi-OCR-0
-   文字与公式逐页识别
-          |
-          v
-  保护公式、引用、URL、DOI
-          |
-          v
-       Hy-MT3-7B
-        逐块翻译
-          |
-          v
-  规范化 Markdown 并汇总
-          |
-          v
-   阅读、重试、导出
-```
+## 论文目录与缓存
 
 各阶段都会写入论文目录：
 
@@ -79,12 +148,14 @@ data/papers/<translation-id>/
 - 论文标题使用 `#`。
 - 章节标题使用 `##`。
 - 行内公式使用 `$...$`。
-- 行间公式使用 `$$...$$`。
+- 行间公式使用 `$$...$$`，多行公式保留成 `align` 环境，带编号的公式写回 `\tag{}`。
 - 图片和表格保存为原始裁切图片。
 - 引用编号、URL、DOI 和代码标识符在翻译后恢复。
 - LaTeX 的 `\textbf`、`\section`、`\text` 和裸 `align*` 等 OCR 包装会在汇总
   阶段转换为 Markdown。
 - 含多个 URL 的脚注环境会转换为 Markdown 有序列表。
+- 段落内的行内公式不会被重复输出成行间公式；跨页断开的段落在译文里是一个
+  完整段落。
 
 前端使用 `react-markdown`、`remark-math`、`rehype-katex` 和 KaTeX 渲染公式。
 
@@ -397,7 +468,14 @@ python scripts\smoke_real_pipeline.py
 backend/
   app/
     api/            HTTP API
-    pipeline/       PDF、版面、OCR、翻译和 Markdown 汇总
+    pipeline/
+      pdf.py        渲染
+      pp_structure.py  版面分析（调用 PaddleX worker）
+      ocr.py        区域 OCR（Xiaomi-OCR-0）
+      protect.py    占位符保护与还原
+      translator.py 逐块翻译（Hy-MT3-7B）
+      markdown.py   阅读顺序、跨页合并、公式去重与 Markdown 汇总
+      runner.py     阶段编排与缓存
     services/       后台任务 worker
     models.py       SQLite 数据模型
   tests/
@@ -410,6 +488,7 @@ frontend/
   tests/
 
 data/               运行时数据，不进入 Git
+assets/readme/      README 用图（界面截图、管线示意图）
 scripts/            启动和冒烟测试脚本
 docs/               设计与实施文档
 ```

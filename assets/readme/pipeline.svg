@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="656" viewBox="0 0 1240 656" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#9dbcb0"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1f3b32" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <rect width="1240" height="656" fill="#f7faf8"/>
+
+  <!-- 标题 -->
+  <text x="53" y="46" font-size="21" font-weight="600" fill="#1f2a26">PaperTrans 处理管线</text>
+  <text x="53" y="70" font-size="13" fill="#6b7d75">PDF 进，可继续编辑的 Markdown 译文出；每一步都有独立产物和缓存</text>
+
+  <!-- 第一行：4 个阶段 -->
+  <g>
+    <!-- ① -->
+    <rect x="53" y="96" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="81" cy="124" r="13" fill="#2f6b53"/>
+    <text x="81" y="129" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">1</text>
+    <text x="102" y="129" font-size="16" font-weight="600" fill="#1f2a26">输入论文</text>
+    <rect x="73" y="147" width="120" height="22" rx="11" fill="#eef4f0"/>
+    <text x="133" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">URL / 上传 / 本机路径</text>
+    <text x="73" y="196" font-size="12.5" fill="#5b6b64">链接直下、上传 PDF，或直接</text>
+    <text x="73" y="216" font-size="12.5" fill="#5b6b64">读取服务器上的文件路径。</text>
+    <text x="73" y="245" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">source.pdf</text>
+
+    <!-- ② -->
+    <rect x="345" y="96" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="373" cy="124" r="13" fill="#2f6b53"/>
+    <text x="373" y="129" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">2</text>
+    <text x="394" y="129" font-size="16" font-weight="600" fill="#1f2a26">页面渲染</text>
+    <rect x="365" y="147" width="84" height="22" rx="11" fill="#eef4f0"/>
+    <text x="407" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">PyMuPDF</text>
+    <text x="365" y="196" font-size="12.5" fill="#5b6b64">PDF 拆成逐页 PNG，后续所有</text>
+    <text x="365" y="216" font-size="12.5" fill="#5b6b64">识别都在图片上完成。</text>
+    <text x="365" y="245" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">rendered/page-0001.png</text>
+
+    <!-- ③ -->
+    <rect x="637" y="96" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="665" cy="124" r="13" fill="#2f6b53"/>
+    <text x="665" y="129" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">3</text>
+    <text x="686" y="129" font-size="16" font-weight="600" fill="#1f2a26">版面分析</text>
+    <rect x="657" y="147" width="106" height="22" rx="11" fill="#eef4f0"/>
+    <text x="710" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">PP-StructureV3</text>
+    <text x="657" y="196" font-size="12.5" fill="#5b6b64">标出标题、段落、图片、表格</text>
+    <text x="657" y="216" font-size="12.5" fill="#5b6b64">和公式，并给出阅读顺序。</text>
+    <text x="657" y="245" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">analysis/layout.json</text>
+
+    <!-- ④ -->
+    <rect x="929" y="96" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="957" cy="124" r="13" fill="#2f6b53"/>
+    <text x="957" y="129" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">4</text>
+    <text x="978" y="129" font-size="16" font-weight="600" fill="#1f2a26">区域 OCR</text>
+    <rect x="949" y="147" width="98" height="22" rx="11" fill="#eef4f0"/>
+    <text x="998" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">Xiaomi-OCR-0</text>
+    <text x="949" y="196" font-size="12.5" fill="#5b6b64">按区域批量识别，公式直接</text>
+    <text x="949" y="216" font-size="12.5" fill="#5b6b64">输出 LaTeX，而不是截图。</text>
+    <text x="949" y="245" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">analysis/ocr/page-0001.json</text>
+
+    <line x1="311" y1="181" x2="337" y2="181" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="603" y1="181" x2="629" y2="181" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="895" y1="181" x2="921" y2="181" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- 换行连接 -->
+  <path d="M1058 272 L1058 300 Q1058 312 1046 312 L194 312 Q182 312 182 300 L182 306"
+        fill="none" stroke="#9dbcb0" stroke-width="2"/>
+  <line x1="182" y1="312" x2="182" y2="322" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 第二行：4 个阶段 -->
+  <g>
+    <!-- ⑤ -->
+    <rect x="53" y="328" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="81" cy="356" r="13" fill="#2f6b53"/>
+    <text x="81" y="361" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">5</text>
+    <text x="102" y="361" font-size="16" font-weight="600" fill="#1f2a26">占位符保护</text>
+    <rect x="73" y="379" width="132" height="22" rx="11" fill="#eef4f0"/>
+    <text x="139" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">公式 / 引用 / URL / DOI</text>
+    <text x="73" y="428" font-size="12.5" fill="#5b6b64">先把不可翻译的内容替换成</text>
+    <text x="73" y="448" font-size="12.5" fill="#5b6b64">占位标记，翻译后逐字还原。</text>
+    <text x="73" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">[[PT_&lt;nonce&gt;_0000]]</text>
+
+    <!-- ⑥ -->
+    <rect x="345" y="328" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="373" cy="356" r="13" fill="#2f6b53"/>
+    <text x="373" y="361" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">6</text>
+    <text x="394" y="361" font-size="16" font-weight="600" fill="#1f2a26">逐块翻译</text>
+    <rect x="365" y="379" width="76" height="22" rx="11" fill="#eef4f0"/>
+    <text x="403" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">Hy-MT3-7B</text>
+    <text x="365" y="428" font-size="12.5" fill="#5b6b64">102 种目标语言，按块串行</text>
+    <text x="365" y="448" font-size="12.5" fill="#5b6b64">翻译，块级结果即时落库。</text>
+    <text x="365" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">translation_blocks</text>
+
+    <!-- ⑦ -->
+    <rect x="637" y="328" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="665" cy="356" r="13" fill="#2f6b53"/>
+    <text x="665" y="361" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">7</text>
+    <text x="686" y="361" font-size="16" font-weight="600" fill="#1f2a26">汇总排版</text>
+    <rect x="657" y="379" width="150" height="22" rx="11" fill="#eef4f0"/>
+    <text x="732" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">阅读顺序 · 跨页合并 · 去重</text>
+    <text x="657" y="428" font-size="12.5" fill="#5b6b64">先左栏再右栏，接上跨页断句，</text>
+    <text x="657" y="448" font-size="12.5" fill="#5b6b64">丢掉重复的行内公式碎片。</text>
+    <text x="657" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">translated.md + assets/</text>
+
+    <!-- ⑧ -->
+    <rect x="929" y="328" width="258" height="170" rx="14" fill="#ffffff" stroke="#dbe6e0" filter="url(#shadow)"/>
+    <circle cx="957" cy="356" r="13" fill="#2f6b53"/>
+    <text x="957" y="361" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">8</text>
+    <text x="978" y="361" font-size="16" font-weight="600" fill="#1f2a26">阅读与导出</text>
+    <rect x="949" y="379" width="126" height="22" rx="11" fill="#eef4f0"/>
+    <text x="1012" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">原文 / 译文 / 并排</text>
+    <text x="949" y="428" font-size="12.5" fill="#5b6b64">KaTeX 渲染公式，图片按原</text>
+    <text x="949" y="448" font-size="12.5" fill="#5b6b64">顺序嵌入，可导出 Markdown。</text>
+    <text x="949" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">export / view</text>
+
+    <line x1="311" y1="413" x2="337" y2="413" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="603" y1="413" x2="629" y2="413" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="895" y1="413" x2="921" y2="413" stroke="#9dbcb0" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- 缓存说明 -->
+  <rect x="53" y="536" width="1134" height="96" rx="14" fill="#eef4f0" stroke="#d5e6dd"/>
+  <text x="77" y="568" font-size="13.5" font-weight="600" fill="#2f6b53">分阶段缓存：失败或重跑时，不从头再来</text>
+  <text x="77" y="594" font-size="12.5" fill="#4e6058">每个阶段都落盘，缓存键由源 PDF 指纹、渲染参数、版面/OCR 版本和页面内容决定。</text>
+  <text x="77" y="616" font-size="12.5" fill="#4e6058">命中即复用，只有缺失或版本变化的阶段才会重算；服务重启后，未完成的任务自动回到队列。</text>
+
+</svg>
