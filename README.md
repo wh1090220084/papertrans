@@ -163,19 +163,21 @@ data/papers/<translation-id>/
 
 推荐环境：
 
-- Windows
+- Windows / Linux
 - Python 3.12
 - Node.js 20 或更高版本
 - NVIDIA GPU
 - 建议 24 GB 显存
 
-已验证的本地 Python 环境：
+已验证的本地 Python 环境（Windows）：
 
 ```text
 C:\Users\wh109\.conda\envs\paper2trans\python.exe
 ```
 
 其他机器可以使用自己的虚拟环境或 Conda 环境，但 Python 版本需要为 3.12。
+Linux 下 `scripts/dev.sh` 会自动按 `$CONDA_PREFIX`、`.venv`、`python3.12` 的顺序
+找解释器，也可以用 `PAPERTRANS_PYTHON` 指定。
 
 ## 模型目录
 
@@ -241,7 +243,38 @@ npx --prefix frontend playwright install chromium
 
 ## 启动
 
-### 方式一：使用开发脚本
+### 方式一：Linux / macOS 一键启动
+
+```bash
+chmod +x scripts/dev.sh   # 首次执行一次
+./scripts/dev.sh
+```
+
+脚本会先找到可用的 Python 3.12（`$CONDA_PREFIX` → `.venv` → `python3.12` 依次尝试），
+确认 `npm` 与前端依赖已就绪、端口没被占用，然后后台拉起 API 和 Vite（前端输出照常显示在终端）。
+后端就绪后才打印访问地址，按 `Ctrl+C` 会把前后端一起停掉。
+
+常用覆盖项：
+
+```bash
+PAPERTRANS_PYTHON=/opt/conda/envs/paper2trans/bin/python ./scripts/dev.sh  # 指定解释器
+PAPERTRANS_HOST=0.0.0.0 ./scripts/dev.sh    # 远程服务器，允许外部访问
+PAPERTRANS_API_PORT=8010 PAPERTRANS_WEB_PORT=5180 ./scripts/dev.sh         # 换端口
+PAPERTRANS_DEV_RELOAD=0 ./scripts/dev.sh    # 关掉后端热重载
+```
+
+后端日志写到 `logs/api.log`，前端输出同时存一份到 `logs/web.log`。
+换 API 端口时脚本会自动把 `VITE_API_TARGET` 指过去，前端代理不用手改。
+
+两点与直接 `npm run dev` 不同：
+
+- **Vite 的 `r` / `q` 快捷键用不了**。脚本把前端放在独立进程组里跑，避免 `kill` 只打到
+  shell、把 Vite 和 API 剩在后台；后台进程组读终端会被 `SIGTTIN` 挂起，所以 stdin
+  接的是 `/dev/null`，Vite 因此不绑定快捷键。要停止请按 `Ctrl+C`，前后端会一起退出。
+- 不用 `Ctrl+C` 而是 `kill <pid>` 也没问题：信号会立刻触发清理，把前端和 API 一起收掉，
+  不会留下占端口的孤儿进程。
+
+### 方式二：Windows 开发脚本
 
 当前验证环境可以直接运行：
 
@@ -252,17 +285,17 @@ npx --prefix frontend playwright install chromium
 脚本会后台启动 API 和前端。如果 Python 路径不同，请先修改
 `scripts/dev.ps1` 顶部的 `$python`，或使用下面的手动启动方式。
 
-### 方式二：手动启动
+### 方式三：手动启动
 
 终端一，启动后端：
 
-```powershell
+```bash
 python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
 终端二，启动前端：
 
-```powershell
+```bash
 npm --prefix frontend run dev
 ```
 

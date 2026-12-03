@@ -5,6 +5,7 @@ DocLayout-YOLO/
 
 # Runtime data and generated artifacts
 data/
+logs/
 tmp/
 .superpowers/
 .git.sandbox-owned/
