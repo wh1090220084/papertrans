@@ -33,7 +33,7 @@ from app.pipeline.markdown import (
     should_merge_continuation,
 )
 from app.pipeline.models import LayoutRegion, RenderedPage
-from app.pipeline.ocr import XiaomiOcrEngine
+from app.pipeline.ocr import OcrTask, XiaomiOcrEngine
 from app.pipeline.pdf import PdfRenderer
 from app.pipeline.pp_structure import PPStructureV3Analyzer
 from app.pipeline.protect import unwrap_text_only_latex
@@ -92,16 +92,10 @@ class PaperTranslationPipeline:
             )
         self.layout_detector = layout_detector
         if ocr_engine is None:
-            try:
-                ocr_batch_size = int(
-                    os.environ.get("PAPERTRANS_XIAOMI_OCR_BATCH_SIZE", "4")
-                )
-            except ValueError:
-                ocr_batch_size = 4
             ocr_engine = XiaomiOcrEngine(
                 self.project_root / "xiaomi-research" / "Xiaomi-OCR-0",
                 device=os.environ.get("PAPERTRANS_XIAOMI_DEVICE"),
-                batch_size=ocr_batch_size,
+                batch_size=_env_int("PAPERTRANS_XIAOMI_OCR_BATCH_SIZE", 12),
             )
         self.ocr_engine = ocr_engine
         self.translate_batch_size = _env_int("PAPERTRANS_TRANSLATE_BATCH", 8)
@@ -507,17 +501,16 @@ class PaperTranslationPipeline:
         assets_dir.mkdir(parents=True, exist_ok=True)
         total_pages = max(1, len(pages))
 
+        self._prefill_ocr(
+            pages,
+            detected,
+            paper_dir / "analysis" / "ocr",
+            ocr_cache_key,
+            on_stage,
+        )
+
         for page_index, page in enumerate(pages):
-            regions = detected.get(page.page_number, [])
-            if not regions and page.text:
-                regions = [
-                    LayoutRegion(
-                        kind="text",
-                        bbox=(0, 0, page.width, page.height),
-                        confidence=1.0,
-                        text=page.text,
-                    )
-                ]
+            regions = self._page_regions(page, detected)
 
             page_records = self._prepare_page(
                 page,
@@ -540,6 +533,192 @@ class PaperTranslationPipeline:
             )
 
         return records
+
+    def _page_regions(
+        self,
+        page: RenderedPage,
+        detected: dict[int, list[LayoutRegion]],
+    ) -> list[LayoutRegion]:
+        regions = detected.get(page.page_number, [])
+        if not regions and page.text:
+            return [
+                LayoutRegion(
+                    kind="text",
+                    bbox=(0, 0, page.width, page.height),
+                    confidence=1.0,
+                    text=page.text,
+                )
+            ]
+        return regions
+
+    def _text_regions(
+        self,
+        regions: list[LayoutRegion],
+    ) -> list[tuple[int, LayoutRegion, BlockKind]]:
+        return [
+            (order, region, self._block_kind(region.kind))
+            for order, region in enumerate(regions)
+            if region.kind not in {"figure", "table"}
+        ]
+
+    def _prefill_ocr(
+        self,
+        pages: list[RenderedPage],
+        detected: dict[int, list[LayoutRegion]],
+        ocr_cache_dir: Path,
+        ocr_cache_key: str,
+        on_stage: StageCallback,
+    ) -> None:
+        """Recognise every uncached region before building any page.
+
+        Running OCR inside the page loop capped a batch at whatever one page
+        held - the median is seven regions - so most model calls ran with a
+        batch of four and paid the vision prefill over and over. Collecting the
+        tasks across pages lets one call carry a full batch.
+        """
+        pending: list[OcrTask] = []
+        plans: list[tuple[int, list[tuple[int, LayoutRegion, BlockKind]], Path]] = []
+        for page in pages:
+            regions = self._page_regions(page, detected)
+            text_regions = self._text_regions(regions)
+            cache_path = ocr_cache_dir / f"page-{page.page_number:04d}.json"
+            cached = load_ocr_cache(
+                cache_path,
+                ocr_cache_key,
+                page.page_number,
+                len(text_regions),
+            )
+            if cached is not None:
+                continue
+            if not text_regions:
+                save_ocr_cache(
+                    cache_path,
+                    ocr_cache_key,
+                    page.page_number,
+                    0,
+                    [],
+                )
+                continue
+            if self.ocr_engine is None:
+                raise RuntimeError("Xiaomi OCR is required for text blocks")
+            visual_bboxes = tuple(
+                region.bbox
+                for region in regions
+                if region.kind in {"figure", "table"}
+            )
+            plans.append((page.page_number, text_regions, cache_path))
+            pending.extend(
+                OcrTask(
+                    page_image=page.image_path,
+                    region=region,
+                    exclude_bboxes=visual_bboxes,
+                    page=page,
+                )
+                for _order, region, _kind in text_regions
+            )
+
+        if not pending:
+            return
+
+        # 每页填满就落盘：后续某页识别失败时，前面成功的页已经留在缓存里，
+        # 重试不必从头再跑一遍。
+        states: dict[int, dict] = {}
+        index_map: list[tuple[int, int]] = []
+        for page_number, text_regions, cache_path in plans:
+            states[page_number] = {
+                "texts": ["" for _ in text_regions],
+                "kinds": [kind for _order, _region, kind in text_regions],
+                "cache_path": cache_path,
+                "filled": 0,
+            }
+            index_map.extend(
+                (page_number, offset) for offset in range(len(text_regions))
+            )
+
+        def flush(page_number: int) -> None:
+            state = states[page_number]
+            kinds: list[BlockKind] = state["kinds"]
+            save_ocr_cache(
+                state["cache_path"],
+                ocr_cache_key,
+                page_number,
+                len(kinds),
+                [
+                    _normalize_ocr_text(kind, text)
+                    for kind, text in zip(kinds, state["texts"], strict=True)
+                ],
+            )
+
+        def on_result(index: int, source_text: str) -> None:
+            page_number, offset = index_map[index]
+            state = states[page_number]
+            state["texts"][offset] = source_text
+            state["filled"] += 1
+            if state["filled"] == len(state["kinds"]):
+                flush(page_number)
+
+        total = len(pending)
+        on_stage("ocr", 23)
+        try:
+            self._recognize_tasks(
+                pending,
+                lambda done, _total: on_stage("ocr", 23 + round(10 * done / total)),
+                on_result,
+            )
+        except Exception:
+            # 某一页识别失败不该让已经识别完的页白跑：后面逐页构建时会命中缓存，
+            # 失败的那页会再走一次并在这里按原有语义抛出。
+            pass
+
+    def _recognize_tasks(
+        self,
+        tasks: list[OcrTask],
+        on_progress: Callable[[int, int], None],
+        on_result: Callable[[int, str], None],
+    ) -> list[str]:
+        recognize_tasks = getattr(self.ocr_engine, "recognize_tasks", None)
+        if callable(recognize_tasks):
+            return recognize_tasks(
+                tasks,
+                on_progress=on_progress,
+                on_result=on_result,
+            )
+
+        # Engines without cross-page batching: keep the old page-by-page path.
+        by_page: dict[Path, list[int]] = {}
+        for index, task in enumerate(tasks):
+            by_page.setdefault(task.page_image, []).append(index)
+        results = ["" for _task in tasks]
+        done = 0
+        for page_image, indices in by_page.items():
+            page_tasks = [tasks[index] for index in indices]
+            regions = [task.region for task in page_tasks]
+            exclude_bboxes = page_tasks[0].exclude_bboxes
+            page = page_tasks[0].page
+            recognize_many = getattr(self.ocr_engine, "recognize_many", None)
+            if callable(recognize_many):
+                texts = recognize_many(
+                    page_image,
+                    regions,
+                    page=page,
+                    exclude_bboxes=exclude_bboxes,
+                )
+            else:
+                texts = [
+                    self.ocr_engine.recognize(
+                        page_image,
+                        region,
+                        page=page,
+                        exclude_bboxes=exclude_bboxes,
+                    )
+                    for region in regions
+                ]
+            for index, text in zip(indices, texts, strict=True):
+                results[index] = text
+                on_result(index, text)
+            done += len(indices)
+            on_progress(done, len(tasks))
+        return results
 
     def _delete_orphan_blocks(
         self,
@@ -571,11 +750,7 @@ class PaperTranslationPipeline:
             for region in regions
             if region.kind in {"figure", "table"}
         )
-        text_regions = [
-            (order, region, self._block_kind(region.kind))
-            for order, region in enumerate(regions)
-            if region.kind not in {"figure", "table"}
-        ]
+        text_regions = self._text_regions(regions)
         cache_path = ocr_cache_dir / f"page-{page.page_number:04d}.json"
         texts = load_ocr_cache(
             cache_path,

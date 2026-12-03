@@ -7,7 +7,7 @@ from PIL import Image
 
 from app.pipeline.layout import DocLayoutDetector, LocalModelError, NativeLayoutExtractor
 from app.pipeline.models import LayoutRegion, RenderedPage
-from app.pipeline.ocr import XiaomiOcrEngine, crop_region_for_ocr
+from app.pipeline.ocr import OcrTask, XiaomiOcrEngine, crop_region_for_ocr
 from app.pipeline.pdf import PdfRenderer
 
 
@@ -232,6 +232,74 @@ def test_xiaomi_ocr_falls_back_to_single_region_after_batch_error(
 
     assert ocr.recognize_many(page_path, regions) == ["region-1", "region-2"]
     assert ocr.batch_sizes == [2, 1, 1]
+
+
+def test_xiaomi_ocr_batches_across_pages_by_prompt(tmp_path: Path):
+    model_dir = tmp_path / "cross-page-model"
+    model_dir.mkdir()
+    first_page = tmp_path / "cross-one.png"
+    second_page = tmp_path / "cross-two.png"
+    Image.new("RGB", (200, 100), "white").save(first_page)
+    Image.new("RGB", (200, 100), "white").save(second_page)
+    tasks = [
+        OcrTask(first_page, LayoutRegion("text", (0, 0, 100, 50), 1.0)),
+        OcrTask(first_page, LayoutRegion("formula", (0, 50, 100, 100), 1.0)),
+        OcrTask(second_page, LayoutRegion("text", (0, 0, 100, 50), 1.0)),
+    ]
+
+    class CrossPageOcr(XiaomiOcrEngine):
+        def __init__(self):
+            super().__init__(model_dir, batch_size=8)
+            self.calls: list[tuple[str, int]] = []
+
+        def _generate_batch(self, crops, prompt):
+            self.calls.append((prompt, len(crops)))
+            return [f"call{len(self.calls)}-{index}" for index in range(len(crops))]
+
+    ocr = CrossPageOcr()
+
+    results = ocr.recognize_tasks(tasks)
+
+    # 两页的正文合成一批（不是按页拆开），公式单独一批
+    assert ocr.calls == [
+        ("Extract the text in the image.", 2),
+        (
+            "Extract the mathematical formula as LaTeX only. "
+            "Do not explain it and do not add Markdown code fences.",
+            1,
+        ),
+    ]
+    assert results == ["call1-0", "$$call2-0$$", "call1-1"]
+
+
+def test_xiaomi_ocr_reports_each_region_as_soon_as_it_is_ready(tmp_path: Path):
+    model_dir = tmp_path / "progress-model"
+    model_dir.mkdir()
+    page_path = tmp_path / "progress.png"
+    Image.new("RGB", (200, 100), "white").save(page_path)
+    tasks = [
+        OcrTask(page_path, LayoutRegion("text", (0, 0, 100, 50), 1.0)),
+        OcrTask(page_path, LayoutRegion("text", (0, 50, 100, 100), 1.0)),
+    ]
+
+    class StreamOcr(XiaomiOcrEngine):
+        def __init__(self):
+            super().__init__(model_dir, batch_size=2)
+
+        def _generate_batch(self, crops, _prompt):
+            return [f"text-{index}" for index in range(len(crops))]
+
+    results: list[tuple[int, str]] = []
+    progress: list[tuple[int, int]] = []
+
+    StreamOcr().recognize_tasks(
+        tasks,
+        on_progress=lambda done, total: progress.append((done, total)),
+        on_result=lambda index, text: results.append((index, text)),
+    )
+
+    assert results == [(0, "text-0"), (1, "text-1")]
+    assert progress == [(2, 2)]
 
 
 def test_xiaomi_ocr_builds_one_conversation_per_crop(tmp_path: Path):

@@ -1,7 +1,8 @@
 import gc
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from PIL import Image, ImageDraw
 
@@ -14,6 +15,23 @@ _FORMULA_PROMPT = (
     "Extract the mathematical formula as LaTeX only. "
     "Do not explain it and do not add Markdown code fences."
 )
+
+ProgressCallback = Callable[[int, int], None]
+
+
+@dataclass(frozen=True)
+class OcrTask:
+    """A single region waiting for recognition.
+
+    Tasks from different pages are interchangeable, which is what allows the
+    runner to hand the whole document over at once instead of one page at a
+    time.
+    """
+
+    page_image: Path
+    region: LayoutRegion
+    exclude_bboxes: tuple[tuple[float, float, float, float], ...] = ()
+    page: RenderedPage | None = None
 
 
 def crop_region_for_ocr(
@@ -107,78 +125,114 @@ class XiaomiOcrEngine:
         page: RenderedPage | None = None,
         exclude_bboxes: tuple[tuple[float, float, float, float], ...] = (),
     ) -> list[str]:
-        tasks: list[tuple[int, Path, str]] = []
+        return self.recognize_tasks(
+            [
+                OcrTask(
+                    page_image=page_image,
+                    region=region,
+                    exclude_bboxes=exclude_bboxes,
+                    page=page,
+                )
+                for region in regions
+            ]
+        )
+
+    def recognize_tasks(
+        self,
+        tasks: list[OcrTask],
+        *,
+        on_progress: ProgressCallback | None = None,
+        on_result: Callable[[int, str], None] | None = None,
+    ) -> list[str]:
+        """Recognise regions from any number of pages in one batched pass.
+
+        Every call to ``generate`` pays for the vision tower and the prefill of
+        the crop, so the goal is to fit as many regions as the GPU tolerates
+        into each call. Grouping by prompt type (instead of by page) lets a
+        page with three paragraphs and a formula still fill up a batch with
+        paragraphs from the next page.
+        """
+        results = ["" for _task in tasks]
+        if not tasks:
+            return results
+
+        grouped: dict[str, list[tuple[int, Image.Image]]] = {
+            _TEXT_PROMPT: [],
+            _FORMULA_PROMPT: [],
+        }
+        by_page: dict[Path, list[tuple[int, OcrTask]]] = {}
+        for index, task in enumerate(tasks):
+            by_page.setdefault(task.page_image, []).append((index, task))
+
+        images: list[Image.Image] = []
         try:
-            with Image.open(page_image) as image:
-                for index, region in enumerate(regions):
+            for page_image, page_tasks in by_page.items():
+                image = Image.open(page_image)
+                image.load()
+                images.append(image)
+                for index, task in page_tasks:
                     crop = crop_region_for_ocr(
                         image,
-                        region,
-                        exclude_bboxes=exclude_bboxes,
+                        task.region,
+                        exclude_bboxes=task.exclude_bboxes,
                     )
                     if crop.width == 0 or crop.height == 0:
                         continue
-                    crop_path = page_image.parent / f"ocr-{uuid4().hex}.png"
-                    crop.save(crop_path)
-                    tasks.append(
-                        (
-                            index,
-                            crop_path,
-                            _FORMULA_PROMPT
-                            if region.kind == "formula"
-                            else _TEXT_PROMPT,
-                        )
+                    prompt = (
+                        _FORMULA_PROMPT
+                        if task.region.kind == "formula"
+                        else _TEXT_PROMPT
                     )
+                    grouped[prompt].append((index, crop))
 
-            results = ["" for _region in regions]
-            cursor = 0
-            while cursor < len(tasks):
-                prompt = tasks[cursor][2]
-                end = cursor + 1
-                while (
-                    end < len(tasks)
-                    and len(tasks[cursor:end]) < self.batch_size
-                    and tasks[end][2] == prompt
-                ):
-                    end += 1
-                batch = tasks[cursor:end]
-                batch_indices = [item[0] for item in batch]
-                crop_paths = [item[1] for item in batch]
-                texts = self._generate_or_fallback(crop_paths, prompt)
-                for index, text in zip(batch_indices, texts, strict=True):
-                    results[index] = text.strip()
-                cursor = end
-
-            for index, region in enumerate(regions):
-                text = results[index]
-                if region.kind == "formula" and text and not (
-                    text.startswith("$$") or text.startswith("$")
-                ):
-                    results[index] = f"$${text}$$"
-            return results
+            done = 0
+            total = len(tasks)
+            for prompt, items in grouped.items():
+                for start in range(0, len(items), self.batch_size):
+                    chunk = items[start : start + self.batch_size]
+                    texts = self._generate_or_fallback(
+                        [crop for _index, crop in chunk],
+                        prompt,
+                    )
+                    for (index, _crop), text in zip(chunk, texts, strict=True):
+                        results[index] = text.strip()
+                        region = tasks[index].region
+                        text = results[index]
+                        if (
+                            region.kind == "formula"
+                            and text
+                            and not text.startswith("$")
+                        ):
+                            results[index] = f"$${text}$$"
+                        if on_result is not None:
+                            on_result(index, results[index])
+                    done += len(chunk)
+                    if on_progress is not None:
+                        on_progress(done, total)
         finally:
-            for _index, crop_path, _prompt in tasks:
-                crop_path.unlink(missing_ok=True)
+            for image in images:
+                image.close()
+        return results
 
     def _generate_or_fallback(
         self,
-        crop_paths: list[Path],
+        crops: list[Image.Image],
         prompt: str,
     ) -> list[str]:
         try:
-            outputs = self._generate_batch(crop_paths, prompt)
-            if len(outputs) != len(crop_paths):
+            outputs = self._generate_batch(crops, prompt)
+            if len(outputs) != len(crops):
                 raise RuntimeError(
                     f"OCR returned {len(outputs)} results for "
-                    f"{len(crop_paths)} regions"
+                    f"{len(crops)} regions"
                 )
         except Exception:
-            if len(crop_paths) == 1:
+            if len(crops) == 1:
                 raise
             self._clear_cuda_cache()
             outputs = []
-            for crop_path in crop_paths:
-                single = self._generate_batch([crop_path], prompt)
+            for crop in crops:
+                single = self._generate_batch([crop], prompt)
                 if len(single) != 1:
                     raise RuntimeError(
                         f"OCR returned {len(single)} results for 1 region"
@@ -186,10 +240,10 @@ class XiaomiOcrEngine:
                 outputs.extend(single)
         return outputs
 
-    def _generate_batch(self, crop_paths: list[Path], prompt: str) -> list[str]:
+    def _generate_batch(self, crops: list[Image.Image], prompt: str) -> list[str]:
         processor, model = self._load()
         processor.tokenizer.padding_side = "left"
-        messages = self._build_messages(crop_paths, prompt)
+        messages = self._build_messages(crops, prompt)
         inputs = processor.apply_chat_template(
             messages,
             tokenize=True,
@@ -213,20 +267,23 @@ class XiaomiOcrEngine:
 
     @staticmethod
     def _build_messages(
-        crop_paths: list[Path],
+        crops: list[Image.Image],
         prompt: str,
     ) -> list[list[dict[str, Any]]]:
+        # Crops are handed over as in-memory images: writing them to disk and
+        # letting the processor read them back costs ~100 ms per page and
+        # leaves hundreds of temp files behind.
         return [
             [
                 {
                     "role": "user",
                     "content": [
-                        {"type": "image", "url": str(crop_path)},
+                        {"type": "image", "url": crop},
                         {"type": "text", "text": prompt},
                     ],
                 }
             ]
-            for crop_path in crop_paths
+            for crop in crops
         ]
 
     @staticmethod

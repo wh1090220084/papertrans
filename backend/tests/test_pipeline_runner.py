@@ -1271,6 +1271,89 @@ def test_pipeline_uses_ocr_recognize_many_for_page(client, tmp_path: Path):
     ]
 
 
+def test_pipeline_batches_ocr_across_pages(client, tmp_path: Path):
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        translation = Translation(
+            title="Cross page OCR paper",
+            source_kind="upload",
+            source_value="cross-page.pdf",
+            source_pdf_path="source.pdf",
+            target_language_code="zh",
+            target_language_name_zh="Chinese",
+            target_language_name_en="Chinese",
+            status="rendering",
+        )
+        session.add(translation)
+        session.commit()
+        translation_id = translation.id
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / translation_id
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    first_page = tmp_path / "cross-page-one.png"
+    second_page = tmp_path / "cross-page-two.png"
+    Image.new("RGB", (100, 100), "white").save(first_page)
+    Image.new("RGB", (100, 100), "white").save(second_page)
+
+    class TwoPageRenderer:
+        def render(self, _pdf_path, _output_dir):
+            return [
+                RenderedPage(1, first_page, 100, 100, ""),
+                RenderedPage(2, second_page, 100, 100, ""),
+            ]
+
+    class TwoPageLayout:
+        cache_version = "cross-page-layout-v1"
+
+        def detect(self, _page):
+            return [LayoutRegion("text", (0, 0, 100, 100), 1.0)]
+
+        def unload(self):
+            pass
+
+    class BatchedOcr:
+        cache_version = "cross-page-ocr-v1"
+
+        def __init__(self):
+            self.calls: list[list[int]] = []
+
+        def recognize_tasks(self, tasks, *, on_progress=None, on_result=None):
+            self.calls.append([task.page.page_number for task in tasks])
+            texts = [f"Page {task.page.page_number} text" for task in tasks]
+            for index, text in enumerate(texts):
+                if on_result is not None:
+                    on_result(index, text)
+            if on_progress is not None:
+                on_progress(len(texts), len(texts))
+            return texts
+
+        def unload(self):
+            pass
+
+    ocr = BatchedOcr()
+    pipeline = PaperTranslationPipeline(
+        session_factory=session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=TwoPageRenderer(),
+        layout_detector=TwoPageLayout(),
+        ocr_engine=ocr,
+        translator=TranslationEngine(FakeTranslator()),
+    )
+
+    pipeline.run(translation_id)
+
+    assert ocr.calls == [[1, 2]]
+    assert (paper_dir / "analysis" / "ocr" / "page-0001.json").is_file()
+    assert (paper_dir / "analysis" / "ocr" / "page-0002.json").is_file()
+
+    ocr.calls.clear()
+    pipeline.run(translation_id)
+
+    assert ocr.calls == []
+
+
 def test_pipeline_reruns_layout_when_rendered_page_changes(
     client,
     tmp_path: Path,
