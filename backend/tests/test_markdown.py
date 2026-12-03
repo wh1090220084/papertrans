@@ -488,6 +488,33 @@ def test_skips_inline_formulas_with_spacing_and_ellipsis_variants():
     assert markdown.count(r"\{M_1,M_2,\dots,M_t\}") == 1
 
 
+def test_does_not_merge_author_line_into_abstract_on_same_page():
+    # PP-DocLayoutV4 labels the author line as body text, so the translated
+    # author line and the abstract are two Chinese paragraphs on page 1 that
+    # both lack terminal punctuation. Only a page boundary can continue a
+    # sentence, so they must stay apart.
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text="GuangJian Team, Ant Group",
+            translated_text="广建团队，蚂蚁集团",
+            asset_path=None,
+            page_number=1,
+        ),
+        Block(
+            kind="paragraph",
+            source_text="Optical Character Recognition is evolving",
+            translated_text="光学字符识别正从纯文本转录演进",
+            asset_path=None,
+            page_number=1,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "广建团队，蚂蚁集团\n\n光学字符识别正从纯文本转录演进" in markdown
+
+
 def test_merges_paragraph_continued_on_next_page():
     blocks = [
         Block(
@@ -579,6 +606,53 @@ def test_merges_page_continuation_across_intervening_footnote():
 
     assert "在线高清地图构建在下一页继续。" in markdown
     assert "The online HD map construction continues on the next page." in source_markdown
+
+
+def test_does_not_merge_paragraphs_split_around_a_display_formula():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text="The schedule replaces the coefficient with",
+            translated_text="该方案将系数替换为",
+            asset_path=None,
+            page_number=1,
+        ),
+        Block(
+            kind="formula",
+            source_text="$$\\alpha_t = 1$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=1,
+        ),
+        Block(
+            kind="paragraph",
+            source_text="where t is the step.",
+            translated_text="其中 t 是步数。",
+            asset_path=None,
+            page_number=1,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+    source_markdown = assemble_markdown(
+        "Paper",
+        [
+            Block(
+                kind=block.kind,
+                source_text=block.source_text,
+                translated_text=None,
+                asset_path=block.asset_path,
+                page_number=block.page_number,
+            )
+            for block in blocks
+        ],
+        "",
+    )
+
+    # The equation has to stay between the two halves of the sentence.
+    assert markdown.index("替换为") < markdown.index("$$") < markdown.index("是步数")
+    assert source_markdown.index("coefficient with") < source_markdown.index("$$")
+    assert source_markdown.index("$$") < source_markdown.index("where t is")
 
 
 def test_does_not_merge_complete_sentence_across_pages():

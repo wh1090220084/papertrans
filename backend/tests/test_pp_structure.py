@@ -10,14 +10,23 @@ from app.pipeline.pp_structure import (
 )
 
 
-def _block(label: str, bbox: list[int], content: str = "", order: int = 0) -> dict:
-    return {
+def _block(
+    label: str,
+    bbox: list[int],
+    content: str = "",
+    order: int | None = 0,
+) -> dict:
+    block = {
         "block_label": label,
         "block_content": content,
         "block_bbox": bbox,
         "block_id": order,
-        "block_order": order,
     }
+    # ``None`` models a detector without reading order (PP-DocLayout_plus-L),
+    # which makes the parser fall back to its geometric heuristic.
+    if order is not None:
+        block["block_order"] = order
+    return block
 
 
 def test_pp_structure_parser_maps_content_and_discards_page_numbers():
@@ -245,9 +254,9 @@ def test_side_by_side_table_includes_caption_and_masks_notes():
         "width": 1000,
         "height": 1400,
         "parsing_res_list": [
-            _block("text", [610, 180, 930, 690], "", 0),
-            _block("table", [100, 210, 590, 700], "", 1),
-            _block("figure_title", [300, 120, 900, 160], "", 2),
+            _block("text", [610, 180, 930, 690], "", None),
+            _block("table", [100, 210, 590, 700], "", None),
+            _block("figure_title", [300, 120, 900, 160], "", None),
         ],
     }
 
@@ -293,8 +302,8 @@ def test_table_is_ordered_before_right_side_notes():
         "width": 1000,
         "height": 1400,
         "parsing_res_list": [
-            _block("text", [610, 190, 930, 690], "Right-side table notes", 0),
-            _block("table", [100, 210, 590, 690], order=1),
+            _block("text", [610, 190, 930, 690], "Right-side table notes", None),
+            _block("table", [100, 210, 590, 690], order=None),
         ],
     }
 
@@ -309,11 +318,11 @@ def test_two_column_body_is_ordered_left_before_right():
         "width": 1000,
         "height": 1400,
         "parsing_res_list": [
-            _block("doc_title", [80, 40, 920, 100], "Paper title", 0),
-            _block("text", [80, 180, 470, 340], "Left top", 1),
-            _block("text", [530, 180, 920, 340], "Right top", 2),
-            _block("text", [80, 360, 470, 620], "Left bottom", 3),
-            _block("text", [530, 360, 920, 620], "Right bottom", 4),
+            _block("doc_title", [80, 40, 920, 100], "Paper title", None),
+            _block("text", [80, 180, 470, 340], "Left top", None),
+            _block("text", [530, 180, 920, 340], "Right top", None),
+            _block("text", [80, 360, 470, 620], "Left bottom", None),
+            _block("text", [530, 360, 920, 620], "Right bottom", None),
         ],
     }
 
@@ -325,6 +334,108 @@ def test_two_column_body_is_ordered_left_before_right():
         "Left bottom",
         "Right top",
         "Right bottom",
+    ]
+
+
+def test_v4_reading_order_overrides_column_heuristic():
+    # The model interleaves the columns (a full-width note sits in between),
+    # which the geometric heuristic would never produce.
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("text", [80, 180, 470, 340], "Left top", 0),
+            _block("text", [530, 180, 920, 340], "Right top", 1),
+            _block("text", [80, 620, 920, 700], "Full width note", 2),
+            _block("text", [80, 360, 470, 600], "Left bottom", 3),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.text for region in regions] == [
+        "Left top",
+        "Right top",
+        "Full width note",
+        "Left bottom",
+    ]
+
+
+def test_v4_inline_formula_boxes_are_dropped():
+    # V4 cuts $x_i$ out of the paragraph into its own box, but the text box
+    # still covers the line: keeping it would OCR and translate it twice.
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("text", [80, 200, 920, 260], "where the token is", 0),
+            _block("inline_formula", [420, 210, 500, 250], r"x_i", 1),
+            _block("display_formula", [200, 300, 700, 360], r"y = 2x", 2),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["text", "formula"]
+    assert regions[1].text == "$$y = 2x$$"
+
+
+def test_v4_display_formula_absorbs_its_number():
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("display_formula", [200, 300, 700, 360], r"y = 2x", 0),
+            _block("formula_number", [880, 320, 930, 350], "(3)", 1),
+            _block("text", [80, 400, 920, 460], "Body", 2),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["formula", "text"]
+    assert regions[0].bbox == (200.0, 300.0, 930.0, 360.0)
+
+
+def test_v4_extra_labels_are_mapped_or_ignored():
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("vertical_text", [80, 100, 140, 400], "竖排文字", 0),
+            _block("vision_footnote", [200, 500, 700, 540], "note", 1),
+            _block("formula_number", [880, 620, 930, 650], "(4)", 2),
+            _block("text", [80, 700, 920, 760], "Body", 3),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["text", "caption", "text"]
+
+
+def test_v4_places_unordered_visuals_between_ordered_text():
+    # V4 only orders text-like blocks: without the geometric slot the table
+    # would be pushed to the end of the page.
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("table", [80, 660, 920, 1080], None),
+            _block("text", [80, 1100, 920, 1200], "After table", 1),
+            _block("text", [80, 1250, 920, 1350], "Last", 2),
+            _block("text", [80, 200, 920, 300], "Before table", 0),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["text", "table", "text", "text"]
+    assert [region.text for region in regions] == [
+        "Before table",
+        None,
+        "After table",
+        "Last",
     ]
 
 

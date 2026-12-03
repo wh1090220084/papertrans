@@ -427,7 +427,12 @@ def join_continuation_text(left: str, right: str) -> str:
     return f"{left} {right}"
 
 
-def _has_continuation_boundary(previous_text: str, current_text: str) -> bool:
+def _has_continuation_boundary(
+    previous_text: str,
+    current_text: str,
+    *,
+    same_page: bool = False,
+) -> bool:
     left = previous_text.rstrip()
     right = current_text.lstrip()
     if not left or not right:
@@ -442,6 +447,11 @@ def _has_continuation_boundary(previous_text: str, current_text: str) -> bool:
         return True
     if left_character.islower() and right_character.islower():
         return True
+    if same_page:
+        # Two Chinese paragraphs on one page are separate blocks: with no
+        # lowercase signal and no terminal or continuation mark, gluing them
+        # joins an author line or a list lead-in onto the next paragraph.
+        return False
     return (
         "\u4e00" <= left_character <= "\u9fff"
         and "\u4e00" <= right_character <= "\u9fff"
@@ -468,7 +478,11 @@ def should_merge_continuation(previous: Block, current: Block) -> bool:
         return False
     if _NEW_BLOCK_PREFIX.match(current_text):
         return False
-    return _has_continuation_boundary(previous_text, current_text)
+    return _has_continuation_boundary(
+        previous_text,
+        current_text,
+        same_page=previous.page_number == current.page_number,
+    )
 
 
 def _merge_page_continuations(blocks: list[Block]) -> list[Block]:
@@ -481,6 +495,11 @@ def _merge_page_continuations(blocks: list[Block]) -> list[Block]:
                 break
             if should_merge_continuation(candidate, block):
                 merge_index = index
+                break
+            if candidate.kind not in {"paragraph", "reference"}:
+                # A formula, figure or table sits between the two paragraphs,
+                # so the sentence was split around it: merging would move the
+                # paragraph past the visual and leave the equation behind.
                 break
         if merge_index is not None:
             previous = merged[merge_index]

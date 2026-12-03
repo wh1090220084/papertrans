@@ -28,16 +28,19 @@ _LABEL_MAP = {
     "image_caption": "caption",
     "table_caption": "caption",
     "table_title": "caption",
+    # PP-DocLayoutV3/V4 label, a short note printed inside a chart or diagram
+    "vision_footnote": "caption",
     "image": "figure",
     "figure": "figure",
     "chart": "figure",
     "table": "table",
     "formula": "formula",
-    "inline_formula": "formula",
+    "display_formula": "formula",
     "interline_formula": "formula",
     "equation": "formula",
     "reference": "reference",
     "footnote": "reference",
+    "vertical_text": "text",
 }
 
 _IGNORED_LABELS = {
@@ -49,6 +52,15 @@ _IGNORED_LABELS = {
     "footer_image",
     "aside_text",
     "seal",
+    # The equation number printed at the right of a display formula. It is
+    # folded into the formula box by ``_absorb_formula_numbers`` so OCR reads
+    # the whole line exactly once.
+    "formula_number",
+    # PP-DocLayoutV3/V4 cut inline math (``$x_i$``) out of a paragraph into its
+    # own box. The surrounding ``text`` box still covers that line, so keeping
+    # it would OCR and translate the same formula twice — the exact bug the
+    # markdown de-duplication heuristics had to mop up for plus-L output.
+    "inline_formula",
 }
 
 
@@ -59,7 +71,8 @@ def install_modelscope_stub() -> None:
 
     def unavailable_download(*_args, **_kwargs):
         raise RuntimeError(
-            "PP-StructureV3 model is not cached and ModelScope is disabled in the GPU worker"
+            "Layout model is not cached locally and ModelScope download is "
+            "disabled in the GPU worker"
         )
 
     module.snapshot_download = unavailable_download
@@ -322,10 +335,73 @@ def _crop_mask_bboxes(
     return tuple(masks)
 
 
+def _absorb_formula_numbers(blocks: list[dict], page_width: float) -> None:
+    """Grow each display-formula box so it swallows its equation number.
+
+    PP-DocLayoutV4 reports ``display_formula`` and the trailing ``(13)`` as two
+    boxes. They sit on the same baseline, so cropping the formula alone would
+    drop the number from the page. Widening the box to the right keeps the
+    number in the same OCR crop, which is how plus-L behaved.
+    """
+    numbers = [
+        block
+        for block in blocks
+        if str(block.get("block_label", "")).lower() == "formula_number"
+    ]
+    if not numbers:
+        return
+    # The number is right-aligned at the page (or column) margin, so the gap to
+    # the equation can be wide; only blank space sits in between.
+    max_gap = max(8.0, page_width * 0.45)
+    for block in blocks:
+        if str(block.get("block_label", "")).lower() not in {
+            "formula",
+            "display_formula",
+            "interline_formula",
+            "equation",
+        }:
+            continue
+        bbox = [float(value) for value in block.get("block_bbox", [0, 0, 0, 0])]
+        for number in numbers:
+            number_bbox = [float(value) for value in number.get("block_bbox", [])]
+            if len(number_bbox) != 4:
+                continue
+            center_y = (number_bbox[1] + number_bbox[3]) / 2
+            if not bbox[1] - 2 <= center_y <= bbox[3] + 2:
+                continue
+            gap = number_bbox[0] - bbox[2]
+            if gap < -2 or gap > max_gap:
+                continue
+            bbox[2] = max(bbox[2], number_bbox[2])
+            bbox[1] = min(bbox[1], number_bbox[1])
+            bbox[3] = max(bbox[3], number_bbox[3])
+        block["block_bbox"] = bbox
+
+
+def _visual_slot(
+    region: LayoutRegion,
+    ordered_text: list[tuple[int, LayoutRegion]],
+) -> float:
+    """Where a box without a predicted order falls in the ordered text flow."""
+    center = (region.bbox[1] + region.bbox[3]) / 2
+    position = 0
+    for index, (_order, text_region) in enumerate(ordered_text):
+        text_center = (text_region.bbox[1] + text_region.bbox[3]) / 2
+        if text_center <= center:
+            position = index + 1
+    return position - 0.5
+
+
 def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
     width = float(page.get("width") or 0)
     height = float(page.get("height") or 0)
     blocks = page.get("parsing_res_list") or []
+    # PP-DocLayoutV3/V4 predict reading order; plus-L does not. Only trust the
+    # predicted order when at least one block carries it.
+    has_model_order = any(
+        raw.get("block_order") is not None for raw in blocks
+    )
+    _absorb_formula_numbers(blocks, width)
 
     visual_blocks: list[dict] = []
     text_regions: list[tuple[int, LayoutRegion]] = []
@@ -338,9 +414,15 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
             continue
         bbox = tuple(float(value) for value in raw.get("block_bbox", [0, 0, 0, 0]))
         text = _content_text(raw.get("block_content"))
-        order = int(raw.get("block_order") if raw.get("block_order") is not None else index)
+        # V4 orders text-like blocks only (table/figure get ``None``), so keep
+        # the raw value and resolve the rest geometrically further down.
+        order = (
+            None
+            if raw.get("block_order") is None
+            else int(raw["block_order"])
+        )
         if kind in {"figure", "table"}:
-            visual_blocks.append({"kind": kind, "bbox": bbox, "order": order})
+            visual_blocks.append({"kind": kind, "bbox": bbox})
             continue
         if _is_page_number(text, bbox, height):
             continue
@@ -456,6 +538,47 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
                 crop_mask_bboxes=_crop_mask_bboxes(crop_bbox, None, filtered_text),
             )
         )
+
+    if has_model_order:
+        # V4 solves reflow for text, but leaves ``order`` empty on tables,
+        # figures and captions. Slot those between the ordered text blocks by
+        # vertical position: if ``pos`` text blocks sit above the box, it sorts
+        # a half step before text ``pos``.
+        ordered_text = sorted(
+            [(order, region) for order, region in filtered_text if order is not None],
+            key=lambda item: item[0],
+        )
+        keyed: list[tuple[tuple[float, float], LayoutRegion]] = [
+            ((float(index), 0.0), region)
+            for index, (_order, region) in enumerate(ordered_text)
+        ]
+        for region in visual_regions:
+            keyed.append(
+                (
+                    (
+                        _visual_slot(region, ordered_text),
+                        (region.bbox[1] + region.bbox[3]) / 2,
+                    ),
+                    region,
+                )
+            )
+        for order, region in filtered_text:
+            if order is not None:
+                continue
+            keyed.append(
+                (
+                    (
+                        _visual_slot(region, ordered_text),
+                        (region.bbox[1] + region.bbox[3]) / 2,
+                    ),
+                    region,
+                )
+            )
+        return [
+            region
+            for _key, region in sorted(keyed, key=lambda item: item[0])
+        ]
+
     ordered_region_values = _order_regions_for_reading(
         [region for _order, region in filtered_text] + visual_regions,
         width,
@@ -504,7 +627,7 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
 
 
 class PPStructureV3Analyzer:
-    cache_version = "pp-structure-layout-v4"
+    cache_version = "pp-doclayout-v4"
 
     def __init__(self, *, device: str = "cpu") -> None:
         self.device = device

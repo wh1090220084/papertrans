@@ -44,7 +44,7 @@
     <text x="665" y="129" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">3</text>
     <text x="686" y="129" font-size="16" font-weight="600" fill="#1f2a26">版面分析</text>
     <rect x="657" y="147" width="106" height="22" rx="11" fill="#eef4f0"/>
-    <text x="710" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">PP-StructureV3</text>
+    <text x="710" y="162" font-size="11" fill="#2f6b53" text-anchor="middle">PP-DocLayoutV4</text>
     <text x="657" y="196" font-size="12.5" fill="#5b6b64">标出标题、段落、图片、表格</text>
     <text x="657" y="216" font-size="12.5" fill="#5b6b64">和公式，并给出阅读顺序。</text>
     <text x="657" y="245" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">analysis/layout.json</text>
@@ -78,7 +78,7 @@
     <text x="81" y="361" font-size="13" font-weight="600" fill="#ffffff" text-anchor="middle">5</text>
     <text x="102" y="361" font-size="16" font-weight="600" fill="#1f2a26">占位符保护</text>
     <rect x="73" y="379" width="132" height="22" rx="11" fill="#eef4f0"/>
-    <text x="139" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">公式 / 引用 / URL / DOI</text>
+    <text x="139" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">公式 / 引用 / URL / 术语</text>
     <text x="73" y="428" font-size="12.5" fill="#5b6b64">先把不可翻译的内容替换成</text>
     <text x="73" y="448" font-size="12.5" fill="#5b6b64">占位标记，翻译后逐字还原。</text>
     <text x="73" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">[[PT_&lt;nonce&gt;_0000]]</text>
@@ -90,8 +90,8 @@
     <text x="394" y="361" font-size="16" font-weight="600" fill="#1f2a26">逐块翻译</text>
     <rect x="365" y="379" width="76" height="22" rx="11" fill="#eef4f0"/>
     <text x="403" y="394" font-size="11" fill="#2f6b53" text-anchor="middle">Hy-MT3-7B</text>
-    <text x="365" y="428" font-size="12.5" fill="#5b6b64">102 种目标语言，按块串行</text>
-    <text x="365" y="448" font-size="12.5" fill="#5b6b64">翻译，块级结果即时落库。</text>
+    <text x="365" y="428" font-size="12.5" fill="#5b6b64">102 种目标语言，多块合成</text>
+    <text x="365" y="448" font-size="12.5" fill="#5b6b64">一批翻译，结果按块落库。</text>
     <text x="365" y="477" font-size="11.5" fill="#8a9a93" font-family="Consolas, monospace">translation_blocks</text>
 
     <!-- ⑦ -->
@@ -125,6 +125,6 @@
   <rect x="53" y="536" width="1134" height="96" rx="14" fill="#eef4f0" stroke="#d5e6dd"/>
   <text x="77" y="568" font-size="13.5" font-weight="600" fill="#2f6b53">分阶段缓存：失败或重跑时，不从头再来</text>
   <text x="77" y="594" font-size="12.5" fill="#4e6058">每个阶段都落盘，缓存键由源 PDF 指纹、渲染参数、版面/OCR 版本和页面内容决定。</text>
-  <text x="77" y="616" font-size="12.5" fill="#4e6058">命中即复用，只有缺失或版本变化的阶段才会重算；服务重启后，未完成的任务自动回到队列。</text>
+  <text x="77" y="616" font-size="12.5" fill="#4e6058">命中即复用，只有缺失或版本变化的阶段才会重算；多篇任务按创建顺序排队，重启后未完成的回到队列。</text>
 
 </svg>

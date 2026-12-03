@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 
 import paddle  # noqa: F401
 
@@ -7,22 +8,28 @@ from app.pipeline.pp_structure import install_modelscope_stub
 
 install_modelscope_stub()
 
-from paddlex import create_model
-from paddlex.inference.pipelines import load_pipeline_config
+from paddlex import create_model  # noqa: E402
+
+# PP-DocLayoutV4 detects 25 block classes: it separates ``display_formula``
+# from the trailing ``formula_number``, keeps inline math inside ``text``, and
+# emits a reading ``order`` for every box. PP-StructureV3's own default is
+# still PP-DocLayout_plus-L, so the model has to be requested by name.
+DEFAULT_LAYOUT_MODEL = "PP-DocLayoutV4"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--model-name", default=None)
     args = parser.parse_args()
 
     payload = json.loads(input())
-    config = load_pipeline_config("PP-StructureV3")["SubModules"]["LayoutDetection"]
-    model = create_model(
-        model_name=str(config["model_name"]),
-        model_dir=config.get("model_dir"),
-        device=args.device,
+    model_name = (
+        args.model_name
+        or os.environ.get("PAPERTRANS_LAYOUT_MODEL")
+        or DEFAULT_LAYOUT_MODEL
     )
+    model = create_model(model_name=model_name, device=args.device)
     results: dict[str, dict] = {}
     for item in payload:
         page_number = str(item["page_number"])
@@ -46,10 +53,14 @@ def main() -> None:
                     "block_label": str(box["label"]),
                     "block_bbox": [float(value) for value in box["coordinate"]],
                     "block_content": "",
-                    "block_order": order,
+                    # None means the model does not predict reading order, and
+                    # the parser falls back to its geometric heuristic.
+                    "block_order": (
+                        None if box.get("order") is None else int(box["order"])
+                    ),
                     "block_score": float(box["score"]),
                 }
-                for order, box in enumerate(boxes)
+                for box in boxes
             ],
         }
 
