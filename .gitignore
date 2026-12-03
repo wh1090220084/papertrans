@@ -31,8 +31,9 @@ frontend/vite.config.d.ts
 # Local configuration
 .env
 *.log
-docs/
-xiaomi-research/
-Tencent-Hunyuan/
-DocLayout-YOLO/
 
+# Local notes and drafts
+docs/
+
+# Editor/agent local workspace data
+.workbuddy/
