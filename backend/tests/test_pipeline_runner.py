@@ -5,6 +5,7 @@ import pymupdf
 import pytest
 from sqlalchemy import select
 
+from app.catalog.languages import get_language
 from app.models import Translation, TranslationBlock
 from app.pipeline.contracts import Block
 from app.pipeline.models import LayoutRegion, RenderedPage
@@ -1653,3 +1654,40 @@ def test_pipeline_can_keep_models_loaded(client, tmp_path: Path, monkeypatch):
 
     assert released["translator"] == 0
     assert released["ocr"] >= 1
+def test_stale_translation_is_reusable_only_when_glossary_wording_survives(
+    client, tmp_path: Path
+):
+    class Stub:
+        def unload(self):
+            pass
+
+        def render(self, _pdf_path, _output_dir):
+            return []
+
+        def detect(self, _page):
+            return []
+
+        def recognize(self, *_args, **_kwargs):
+            return ""
+
+    pipeline = PaperTranslationPipeline(
+        session_factory=client.app.state.session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=Stub(),
+        layout_detector=Stub(),
+        ocr_engine=Stub(),
+        translator=TranslationEngine(FakeTranslator()),
+    )
+    chinese = get_language("zh")
+
+    # A block translated before the term was pinned still says 政策优化, so it
+    # has to be translated again instead of being reused.
+    assert pipeline._translation_is_reusable(
+        "Policy optimization details", "策略优化细节", chinese
+    )
+    assert not pipeline._translation_is_reusable(
+        "Policy optimization details", "政策优化细节", chinese
+    )
+    # Blocks without glossary terms keep the old reuse behaviour.
+    assert pipeline._translation_is_reusable("Figure 2 shows", "图 2 显示", chinese)

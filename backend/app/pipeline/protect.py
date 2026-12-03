@@ -2,6 +2,8 @@ import re
 import secrets
 from dataclasses import dataclass
 
+from app.pipeline.glossary import Glossary
+
 
 @dataclass(frozen=True)
 class ProtectedSpan:
@@ -56,7 +58,12 @@ def strip_prompt_echo(text: str) -> str:
     return _PROMPT_ECHO.sub("", text).strip()
 
 
-def protect_spans(text: str) -> ProtectedText:
+def protect_spans(
+    text: str,
+    *,
+    glossary: Glossary | None = None,
+    language_code: str | None = None,
+) -> ProtectedText:
     text = unwrap_text_only_latex(text)
     nonce = secrets.token_hex(8)
     while f"[[PT_{nonce}_" in text:
@@ -70,7 +77,19 @@ def protect_spans(text: str) -> ProtectedText:
         spans.append(ProtectedSpan(kind=kind, original=match.group(0), placeholder=placeholder))
         return placeholder
 
-    return ProtectedText(text=_PROTECTED_PATTERN.sub(replace, text), spans=spans)
+    protected = _PROTECTED_PATTERN.sub(replace, text)
+    if glossary is not None and language_code:
+        # Terms are locked after formulas and URLs so a word inside a formula
+        # or a link is never treated as prose.
+        def term_placeholder(translation: str) -> str:
+            placeholder = f"[[PT_{nonce}_{len(spans):04d}]]"
+            spans.append(
+                ProtectedSpan(kind="term", original=translation, placeholder=placeholder)
+            )
+            return placeholder
+
+        protected = glossary.substitute(protected, language_code, term_placeholder)
+    return ProtectedText(text=protected, spans=spans)
 
 
 def restore_spans(text: str, protected: ProtectedText) -> str:
@@ -88,7 +107,40 @@ def restore_spans(text: str, protected: ProtectedText) -> str:
             raise PlaceholderError(
                 f"Protected placeholder {span.placeholder} occurred {count} times"
             )
-        restored = restored.replace(span.placeholder, span.original)
+        restored = _restore_span(restored, span)
+    return restored
+
+
+_CJK_RANGE = r"\u3400-\u4dbf\u4e00-\u9fff"
+
+
+def _restore_span(text: str, span: ProtectedSpan) -> str:
+    placeholder = span.placeholder
+    if span.kind != "term":
+        return text.replace(placeholder, span.original)
+    # The model treats a locked term as a foreign token and pads it with
+    # spaces: "4.1 [[PT_x_0000]] 流水线". Chinese takes no space next to another
+    # Chinese character, so drop the padding on either side before writing the
+    # term back.
+    restored = re.sub(
+        rf"(?<=[{_CJK_RANGE}])[ \t]*{re.escape(placeholder)}[ \t]*(?=[{_CJK_RANGE}])",
+        span.original,
+        text,
+    )
+    if placeholder in restored:
+        restored = re.sub(
+            rf"(?<=[{_CJK_RANGE}])[ \t]*{re.escape(placeholder)}",
+            span.original,
+            restored,
+        )
+    if placeholder in restored:
+        restored = re.sub(
+            rf"{re.escape(placeholder)}[ \t]*(?=[{_CJK_RANGE}])",
+            span.original,
+            restored,
+        )
+    if placeholder in restored:
+        restored = restored.replace(placeholder, span.original)
     return restored
 
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.schemas.language import Language
+from app.pipeline.glossary import Glossary
 from app.pipeline.protect import (
     PlaceholderError,
     ProtectedText,
@@ -269,10 +270,12 @@ class TranslationEngine:
         *,
         max_chars: int = 3000,
         batch_size: int = 4,
+        glossary: Glossary | None = None,
     ) -> None:
         self.translator = translator
         self.max_chars = max_chars
         self.batch_size = max(1, batch_size)
+        self.glossary = glossary
         self._supports_strict = _accepts_strict(translator)
 
     def _translate(self, text: str, target: Language, *, strict: bool = False) -> str:
@@ -308,7 +311,10 @@ class TranslationEngine:
     def _translate_chunk(self, texts: list[str], target: Language) -> list[str]:
         if not texts:
             return []
-        protected = [protect_spans(text) for text in texts]
+        protected = [
+            protect_spans(text, glossary=self.glossary, language_code=target.code)
+            for text in texts
+        ]
         parts: list[str] = []
         owners: list[int] = []
         for index, item in enumerate(protected):
@@ -362,7 +368,7 @@ class TranslationEngine:
         returns the identical broken output. The retry only has a chance if the
         instruction changes, which is what ``strict`` does.
         """
-        protected = protect_spans(text)
+        protected = protect_spans(text, glossary=self.glossary, language_code=target.code)
         if self._supports_strict:
             try:
                 translated = [

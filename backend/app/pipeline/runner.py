@@ -24,6 +24,7 @@ from app.pipeline.equations import (
     extract_equation_numbers,
     match_equation_number,
 )
+from app.pipeline.glossary import load_glossary
 from app.pipeline.ingestion import IngestionError, IngestionService
 from app.pipeline.markdown import (
     assemble_markdown,
@@ -99,9 +100,11 @@ class PaperTranslationPipeline:
             )
         self.ocr_engine = ocr_engine
         self.translate_batch_size = _env_int("PAPERTRANS_TRANSLATE_BATCH", 8)
+        self.glossary = load_glossary(project_root=self.project_root)
         self.translator = translator or TranslationEngine(
             HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B"),
             batch_size=self.translate_batch_size,
+            glossary=self.glossary,
         )
         self.keep_models_loaded = _env_flag("PAPERTRANS_KEEP_MODELS_LOADED")
 
@@ -176,6 +179,7 @@ class PaperTranslationPipeline:
             paper_dir,
             layout_cache_key,
             equation_numbers,
+            language,
             on_stage,
         )
         records = self._merge_source_continuations(records)
@@ -353,6 +357,7 @@ class PaperTranslationPipeline:
         page_number: int,
         records: list[tuple[TranslationBlock, Block]],
         prior: dict[tuple[int, int], tuple[str | None, str | None]],
+        language: Language,
     ) -> None:
         with self.session_factory() as session:
             session.execute(
@@ -372,6 +377,7 @@ class PaperTranslationPipeline:
                     and self._translation_is_reusable(
                         record.source_text,
                         prior_translation,
+                        language,
                     )
                 ):
                     record.translated_text = prior_translation
@@ -447,15 +453,22 @@ class PaperTranslationPipeline:
                 session.commit()
         return merged
 
-    @staticmethod
     def _translation_is_reusable(
+        self,
         source_text: str | None,
         translated_text: str | None,
+        language: Language,
     ) -> bool:
         if not translated_text:
             return False
         if source_text and translated_text.strip() == source_text.strip():
             if unwrap_text_only_latex(source_text) != source_text:
+                return False
+        # A block written before a term was added to the glossary still carries
+        # the old wording, so it has to be translated again. Checking for the
+        # pinned wording is the only signal stored per block.
+        for match in self.glossary.matches(source_text or "", language.code):
+            if match.translation not in translated_text:
                 return False
         return True
 
@@ -475,6 +488,7 @@ class PaperTranslationPipeline:
         paper_dir: Path,
         layout_cache_key: str,
         equation_numbers: dict[int, list[EquationNumber]],
+        language: Language,
         on_stage: StageCallback,
     ) -> list[tuple[TranslationBlock, Block]]:
         records: list[tuple[TranslationBlock, Block]] = []
@@ -525,6 +539,7 @@ class PaperTranslationPipeline:
                 page.page_number,
                 page_records,
                 prior,
+                language,
             )
             records.extend(page_records)
             on_stage(
