@@ -43,3 +43,11 @@ class TranslationRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+    queue_position: int | None = None
+
+
+class TranslationQueue(BaseModel):
+    """What the worker holds now and what is lined up behind it."""
+
+    active: TranslationRead | None
+    waiting: list[TranslationRead]

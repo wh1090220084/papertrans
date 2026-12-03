@@ -32,6 +32,7 @@ const paper = {
   status: "completed" as const,
   progress: 100,
   error_message: null,
+  queue_position: null,
   created_at: "2026-11-30T00:00:00Z",
   updated_at: "2026-11-30T00:00:00Z",
   completed_at: "2026-11-30T00:00:00Z",
@@ -131,4 +132,24 @@ test("does not show delete action for an active paper", async () => {
   expect(
     screen.queryByRole("button", { name: "删除论文 A Useful Paper" }),
   ).not.toBeInTheDocument();
+});
+
+test("cancels a queued paper instead of deleting it", async () => {
+  const user = userEvent.setup();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  vi.mocked(api.listTranslations).mockResolvedValue([
+    { ...paper, status: "queued", progress: 0, queue_position: 2 },
+  ]);
+  renderLibrary();
+
+  await user.click(
+    await screen.findByRole("button", { name: "取消排队 A Useful Paper" }),
+  );
+
+  await waitFor(() => {
+    expect(confirm).toHaveBeenCalledWith(
+      "确定取消《A Useful Paper》的排队？已上传的 PDF 会一并删除。",
+    );
+    expect(api.deleteTranslation).toHaveBeenCalledWith("paper-1");
+  });
 });

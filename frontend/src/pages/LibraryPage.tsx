@@ -141,11 +141,11 @@ export function LibraryPage() {
               deleteMutation.isPending ? deleteMutation.variables ?? null : null
             }
             onDelete={(paper) => {
-              if (
-                window.confirm(
-                  `确定删除《${paper.title}》及其全部本地文件？此操作不可恢复。`,
-                )
-              ) {
+              const message =
+                paper.status === "queued"
+                  ? `确定取消《${paper.title}》的排队？已上传的 PDF 会一并删除。`
+                  : `确定删除《${paper.title}》及其全部本地文件？此操作不可恢复。`;
+              if (window.confirm(message)) {
                 deleteMutation.mutate(paper.id);
               }
             }}

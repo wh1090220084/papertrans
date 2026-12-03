@@ -37,7 +37,7 @@ export function ReaderToolbar({
         <div>
           <h1>{paper.title}</h1>
           <div className="reader-subtitle">
-            <StatusBadge status={paper.status} />
+            <StatusBadge status={paper.status} queuePosition={paper.queue_position} />
             <span>译为 {paper.target_language_name_zh}</span>
           </div>
         </div>

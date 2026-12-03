@@ -36,6 +36,8 @@ export interface Translation {
   status: TranslationStatus;
   progress: number;
   error_message: string | null;
+  /** 1-based place in line while queued; null once the job starts. */
+  queue_position: number | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;

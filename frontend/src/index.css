@@ -986,6 +986,12 @@ a {
   font-size: 12px;
 }
 
+.reader-queue-note {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .reader-progress {
   grid-column: 1 / -1;
   height: 5px;

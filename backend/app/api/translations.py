@@ -7,14 +7,26 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, Response as FastAPIResponse
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.catalog.languages import get_language
 from app.db.session import get_session
 from app.models import Node, Translation
 from app.pipeline.ingestion import IngestionError, IngestionService
-from app.schemas.translation import TranslationCreate, TranslationNodeUpdate, TranslationRead
+from app.schemas.translation import (
+    TranslationCreate,
+    TranslationNodeUpdate,
+    TranslationQueue,
+    TranslationRead,
+)
+from app.services.queue import (
+    QUEUED,
+    active_translation,
+    queue_position,
+    queue_positions,
+    waiting_translations,
+)
 from app.services.storage import create_translation_dir
 from app.services.storage import safe_child
 
@@ -54,6 +66,25 @@ def _new_translation(
         status="queued",
         progress=0,
     )
+
+
+def _read(translation: Translation, position: int | None = None) -> TranslationRead:
+    model = TranslationRead.model_validate(translation, from_attributes=True)
+    model.queue_position = position
+    return model
+
+
+def _read_queued(
+    session: Session,
+    translation: Translation,
+    positions: dict[str, int] | None = None,
+) -> TranslationRead:
+    if translation.status != QUEUED:
+        return _read(translation)
+    place = positions.get(translation.id) if positions is not None else None
+    if place is None:
+        place = queue_position(session, translation.id)
+    return _read(translation, place)
 
 
 def _completed_translation_or_error(
@@ -129,11 +160,24 @@ async def _create_from_request(request: Request, session: Session) -> Translatio
 async def create_translation(
     request: Request,
     session: Session = Depends(get_session),
-) -> Translation:
+) -> TranslationRead:
     translation = await _create_from_request(request, session)
     session.commit()
     session.refresh(translation)
-    return translation
+    return _read_queued(session, translation)
+
+
+@router.get("/queue", response_model=TranslationQueue)
+def get_translation_queue(session: Session = Depends(get_session)) -> TranslationQueue:
+    active = active_translation(session)
+    waiting = waiting_translations(session)
+    return TranslationQueue(
+        active=_read(active) if active is not None else None,
+        waiting=[
+            _read(translation, position)
+            for position, translation in enumerate(waiting, start=1)
+        ],
+    )
 
 
 @router.get("", response_model=list[TranslationRead])
@@ -142,7 +186,7 @@ def list_translations(
     uncategorized: bool = False,
     search: str | None = None,
     session: Session = Depends(get_session),
-) -> list[Translation]:
+) -> list[TranslationRead]:
     statement = select(Translation)
     if uncategorized:
         statement = statement.where(Translation.node_id.is_(None))
@@ -150,15 +194,24 @@ def list_translations(
         statement = statement.where(Translation.node_id == node_id)
     if search and search.strip():
         statement = statement.where(Translation.title.ilike(f"%{search.strip()}%"))
-    return list(session.scalars(statement.order_by(Translation.created_at.desc())))
+    positions = queue_positions(session)
+    return [
+        _read_queued(session, translation, positions)
+        for translation in session.scalars(
+            statement.order_by(Translation.created_at.desc())
+        )
+    ]
 
 
 @router.get("/{translation_id}", response_model=TranslationRead)
-def get_translation(translation_id: str, session: Session = Depends(get_session)) -> Translation:
+def get_translation(
+    translation_id: str,
+    session: Session = Depends(get_session),
+) -> TranslationRead:
     translation = session.get(Translation, translation_id)
     if translation is None:
         raise _error(404, "translation_not_found", "论文记录不存在")
-    return translation
+    return _read_queued(session, translation)
 
 
 @router.patch("/{translation_id}", response_model=TranslationRead)
@@ -166,7 +219,7 @@ def update_translation(
     translation_id: str,
     payload: TranslationNodeUpdate,
     session: Session = Depends(get_session),
-) -> Translation:
+) -> TranslationRead:
     translation = session.get(Translation, translation_id)
     if translation is None:
         raise _error(404, "translation_not_found", "论文记录不存在")
@@ -175,11 +228,18 @@ def update_translation(
     translation.node_id = payload.node_id
     session.commit()
     session.refresh(translation)
-    return translation
+    return _read_queued(session, translation)
 
 
-@router.post("/{translation_id}/retry", response_model=TranslationRead, status_code=status.HTTP_202_ACCEPTED)
-def retry_translation(translation_id: str, session: Session = Depends(get_session)) -> Translation:
+@router.post(
+    "/{translation_id}/retry",
+    response_model=TranslationRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def retry_translation(
+    translation_id: str,
+    session: Session = Depends(get_session),
+) -> TranslationRead:
     translation = session.get(Translation, translation_id)
     if translation is None:
         raise _error(404, "translation_not_found", "论文记录不存在")
@@ -191,7 +251,7 @@ def retry_translation(translation_id: str, session: Session = Depends(get_sessio
     translation.completed_at = None
     session.commit()
     session.refresh(translation)
-    return translation
+    return _read_queued(session, translation)
 
 
 @router.delete("/{translation_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -203,22 +263,49 @@ def delete_translation(
     translation = session.get(Translation, translation_id)
     if translation is None:
         raise _error(404, "translation_not_found", "论文记录不存在")
-    if translation.status not in {"completed", "failed"}:
+
+    cancelling = translation.status == QUEUED
+    if not cancelling and translation.status not in {"completed", "failed"}:
         raise _error(
             409,
             "translation_not_deletable",
-            "只有已完成或失败的论文可以删除",
+            "任务正在执行，不能删除",
         )
 
     papers_root = (request.app.state.settings.data_dir / "papers").resolve()
     paper_dir = (papers_root / translation.id).resolve()
     if not paper_dir.is_relative_to(papers_root):
         raise _error(500, "invalid_translation_path", "论文目录无效")
-    if paper_dir.exists():
-        shutil.rmtree(paper_dir)
 
-    session.delete(translation)
+    # Remove the row before touching the disk, and only if it still holds the
+    # status we checked: a queued job deleted here is claimed by the worker in
+    # the same instant otherwise, leaving a running job whose files are gone.
+    removable = {QUEUED} if cancelling else {"completed", "failed"}
+    removed = session.execute(
+        delete(Translation).where(
+            Translation.id == translation.id,
+            Translation.status.in_(removable),
+        )
+    ).rowcount
+    if removed != 1:
+        session.rollback()
+        if cancelling:
+            raise _error(
+                409,
+                "translation_already_started",
+                "任务已经开始执行，无法取消排队",
+            )
+        raise _error(
+            409,
+            "translation_not_deletable",
+            "只有已完成或失败的论文可以删除",
+        )
     session.commit()
+
+    # The record is gone, so a leftover directory is garbage rather than data
+    # loss; a locked file must not turn a successful delete into a 500.
+    if paper_dir.exists():
+        shutil.rmtree(paper_dir, ignore_errors=True)
     return FastAPIResponse(status_code=status.HTTP_204_NO_CONTENT)
 
 

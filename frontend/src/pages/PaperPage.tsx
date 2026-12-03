@@ -71,11 +71,17 @@ export function PaperPage() {
       {paper.error_message && <div className="reader-error">{paper.error_message}</div>}
       {paper.status !== "completed" && paper.status !== "failed" && (
         <div className="reader-processing">
-          <StatusBadge status={paper.status} />
-          <strong>{paper.progress}%</strong>
-          <div className="reader-progress">
-            <span style={{ width: `${paper.progress}%` }} />
-          </div>
+          <StatusBadge status={paper.status} queuePosition={paper.queue_position} />
+          {paper.status === "queued" ? (
+            <span className="reader-queue-note">前面的任务完成后自动开始</span>
+          ) : (
+            <>
+              <strong>{paper.progress}%</strong>
+              <div className="reader-progress">
+                <span style={{ width: `${paper.progress}%` }} />
+              </div>
+            </>
+          )}
         </div>
       )}
       {paper.status === "completed" && (

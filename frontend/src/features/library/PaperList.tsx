@@ -62,7 +62,11 @@ export function PaperList({
     <div className="paper-list" role="list">
       {papers.map((paper) => {
         const dragging = ACTIVE_STATUSES.has(paper.status);
-        const deletable = paper.status === "completed" || paper.status === "failed";
+        const deletable =
+          paper.status === "completed" ||
+          paper.status === "failed" ||
+          paper.status === "queued";
+        const cancelling = paper.status === "queued";
         const deleting = deletingPaperId === paper.id;
         return (
           <article
@@ -94,13 +98,13 @@ export function PaperList({
             </div>
             <div className="paper-state">
               <div className="paper-status-line">
-                <StatusBadge status={paper.status} />
+                <StatusBadge status={paper.status} queuePosition={paper.queue_position} />
                 {deletable && (
                   <button
                     className="paper-delete"
                     type="button"
-                    title="删除论文"
-                    aria-label={`删除论文 ${paper.title}`}
+                    title={cancelling ? "取消排队" : "删除论文"}
+                    aria-label={`${cancelling ? "取消排队" : "删除论文"} ${paper.title}`}
                     disabled={deleting}
                     onClick={() => onDelete(paper)}
                   >

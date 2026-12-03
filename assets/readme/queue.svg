@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="520" viewBox="0 0 1240 520" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <defs>
+    <marker id="time-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#9dbcb0"/>
+    </marker>
+    <filter id="q-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1f3b32" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <rect width="1240" height="520" fill="#f7faf8"/>
+
+  <text x="53" y="46" font-size="21" font-weight="600" fill="#1f2a26">任务排队</text>
+  <text x="53" y="70" font-size="13" fill="#6b7d75">同一时刻只有一个任务占用 GPU，其余按创建顺序等待，前一个结束才轮到下一个</text>
+
+  <!-- 切换点虚线：上一个任务结束 = 下一个任务开始 -->
+  <line x1="540" y1="104" x2="540" y2="318" stroke="#cfded7" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="920" y1="104" x2="920" y2="318" stroke="#cfded7" stroke-width="1.2" stroke-dasharray="4 5"/>
+
+  <!-- 任务 A -->
+  <text x="53" y="146" font-size="13.5" font-weight="600" fill="#1f2a26">任务 A</text>
+  <text x="53" y="164" font-size="11.5" fill="#8a9a93">最先创建</text>
+  <rect x="210" y="118" width="328" height="44" rx="9" fill="#e6f1eb" stroke="#b6d5ca"/>
+  <text x="374" y="146" font-size="12.5" font-weight="600" fill="#2f6b53" text-anchor="middle">运行中</text>
+  <circle cx="562" cy="140" r="6" fill="#2f6b53"/>
+  <text x="578" y="145" font-size="12" fill="#2f6b53">完成</text>
+
+  <!-- 任务 B -->
+  <text x="53" y="216" font-size="13.5" font-weight="600" fill="#1f2a26">任务 B</text>
+  <text x="53" y="234" font-size="11.5" fill="#8a9a93">第二个创建</text>
+  <rect x="210" y="188" width="328" height="44" rx="9" fill="#f2f0e9" stroke="#ddd9cf"/>
+  <text x="374" y="216" font-size="12.5" fill="#7c7a72" text-anchor="middle">排队中 · 第 1 位</text>
+  <rect x="544" y="188" width="374" height="44" rx="9" fill="#e6f1eb" stroke="#b6d5ca"/>
+  <text x="731" y="216" font-size="12.5" font-weight="600" fill="#2f6b53" text-anchor="middle">运行中</text>
+  <circle cx="942" cy="210" r="6" fill="#2f6b53"/>
+  <text x="958" y="215" font-size="12" fill="#2f6b53">完成</text>
+
+  <!-- 任务 C -->
+  <text x="53" y="286" font-size="13.5" font-weight="600" fill="#1f2a26">任务 C</text>
+  <text x="53" y="304" font-size="11.5" fill="#8a9a93">最后创建</text>
+  <rect x="210" y="258" width="328" height="44" rx="9" fill="#f2f0e9" stroke="#ddd9cf"/>
+  <text x="374" y="286" font-size="12.5" fill="#7c7a72" text-anchor="middle">排队中 · 第 2 位</text>
+  <rect x="544" y="258" width="374" height="44" rx="9" fill="#f2f0e9" stroke="#ddd9cf"/>
+  <text x="731" y="286" font-size="12.5" fill="#7c7a72" text-anchor="middle">排队中 · 第 1 位</text>
+  <rect x="922" y="258" width="248" height="44" rx="9" fill="#e6f1eb" stroke="#b6d5ca"/>
+  <text x="1046" y="286" font-size="12.5" font-weight="600" fill="#2f6b53" text-anchor="middle">运行中</text>
+
+  <!-- 时间轴 -->
+  <line x1="210" y1="336" x2="1178" y2="336" stroke="#9dbcb0" stroke-width="1.3" marker-end="url(#time-arrow)"/>
+  <text x="210" y="356" font-size="11" fill="#8a9a93" text-anchor="middle">创建 A</text>
+  <text x="540" y="356" font-size="11" fill="#8a9a93" text-anchor="middle">A 完成</text>
+  <text x="920" y="356" font-size="11" fill="#8a9a93" text-anchor="middle">B 完成</text>
+  <text x="1168" y="356" font-size="11" fill="#8a9a93" text-anchor="end">时间</text>
+
+  <line x1="53" y1="386" x2="1187" y2="386" stroke="#e2ece7"/>
+
+  <text x="53" y="418" font-size="12.5" fill="#4e6058">状态标签会显示「排队中 · 第 N 位」，前面的任务完成后自动前进，不需要重新提交。</text>
+  <text x="53" y="446" font-size="12.5" fill="#4e6058">「是否已有任务在跑」和认领写在同一条 SQL 里，即使同时开了多个后端进程也不会并行。</text>
+  <text x="53" y="474" font-size="12.5" fill="#4e6058">排队中的任务可以直接删除（取消排队），论文目录（含 PDF 与缓存）会一并清理。</text>
+</svg>

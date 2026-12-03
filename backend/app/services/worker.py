@@ -7,15 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Translation, utc_now
-
-ACTIVE_STATUSES = {
-    "downloading",
-    "rendering",
-    "layout",
-    "ocr",
-    "translating",
-    "assembling",
-}
+from app.services.queue import ACTIVE_STATUSES, QUEUED, active_translation
 
 
 class RunnablePipeline(Protocol):
@@ -45,20 +37,46 @@ class TranslationWorker:
 
     def _claim(self) -> str | None:
         with self.session_factory() as session:
-            translation = session.scalars(
+            if active_translation(session) is not None:
+                # Another job already owns the pipeline; keep waiting instead of
+                # starting a second one on the same GPU.
+                return None
+            candidate = session.scalars(
                 select(Translation)
-                .where(Translation.status == "queued")
+                .where(Translation.status == QUEUED)
                 .order_by(Translation.created_at, Translation.id)
                 .limit(1)
             ).first()
-            if translation is None:
+            if candidate is None:
                 return None
-            translation.attempts += 1
-            translation.status = "downloading" if translation.source_kind == "url" else "rendering"
-            translation.progress = 5
-            translation.error_message = None
+            status = "downloading" if candidate.source_kind == "url" else "rendering"
+            # Claiming and the single-flight check share one statement: the
+            # EXISTS subquery sees no active job only while no other writer has
+            # committed one, so two workers cannot both win different rows.
+            busy = (
+                select(Translation.id)
+                .where(Translation.status.in_(ACTIVE_STATUSES))
+                .exists()
+            )
+            claimed = session.execute(
+                update(Translation)
+                .where(
+                    Translation.id == candidate.id,
+                    Translation.status == QUEUED,
+                    ~busy,
+                )
+                .values(
+                    status=status,
+                    progress=5,
+                    attempts=Translation.attempts + 1,
+                    error_message=None,
+                    updated_at=utc_now(),
+                )
+            ).rowcount
             session.commit()
-            return translation.id
+            if claimed != 1:
+                return None
+            return candidate.id
 
     def _set_stage(self, translation_id: str, status: str, progress: int) -> None:
         if status not in ACTIVE_STATUSES:

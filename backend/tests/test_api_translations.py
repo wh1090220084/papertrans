@@ -1,6 +1,9 @@
-import pytest
+from datetime import datetime, timezone
 
-from app.models import Translation
+import pytest
+from sqlalchemy import select
+
+from app.models import Translation, TranslationBlock
 
 
 def _create_url_translation(client, code: str = "vi"):
@@ -99,17 +102,76 @@ def test_delete_finished_translation_removes_record_and_files(
         assert session.get(Translation, created["id"]) is None
 
 
+def test_cancel_queued_translation_removes_record_and_files(client):
+    created = _create_url_translation(client).json()
+    paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    with client.app.state.session_factory() as session:
+        session.add(
+            TranslationBlock(
+                translation_id=created["id"],
+                page_number=1,
+                reading_order=1,
+                kind="paragraph",
+                source_text="Queued paper",
+            )
+        )
+        session.commit()
+
+    response = client.delete(f"/api/translations/{created['id']}")
+
+    assert response.status_code == 204
+    assert not paper_dir.exists()
+    assert client.get(f"/api/translations/{created['id']}").status_code == 404
+    with client.app.state.session_factory() as session:
+        # The row is deleted with a Core DELETE, so blocks go via the FK cascade.
+        assert session.get(Translation, created["id"]) is None
+        assert session.scalar(
+            select(TranslationBlock).where(
+                TranslationBlock.translation_id == created["id"]
+            )
+        ) is None
+
+
+def test_files_are_removed_only_after_the_record_is_gone(client, monkeypatch):
+    created = _create_url_translation(client).json()
+    paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+
+    import shutil as shutil_module
+
+    real_rmtree = shutil_module.rmtree
+    record_still_there: list[bool] = []
+
+    def spy(path, **kwargs):
+        with client.app.state.session_factory() as session:
+            record_still_there.append(session.get(Translation, created["id"]) is not None)
+        real_rmtree(path, **kwargs)
+
+    monkeypatch.setattr("app.api.translations.shutil.rmtree", spy)
+
+    assert client.delete(f"/api/translations/{created['id']}").status_code == 204
+    assert record_still_there == [False]
+    assert not paper_dir.exists()
+
+
 def test_delete_active_translation_is_rejected(client):
     created = _create_url_translation(client).json()
     paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
     paper_dir.mkdir(parents=True)
     source = paper_dir / "source.pdf"
     source.write_bytes(b"%PDF-1.7")
+    with client.app.state.session_factory() as session:
+        session.get(Translation, created["id"]).status = "ocr"
+        session.commit()
 
     response = client.delete(f"/api/translations/{created['id']}")
 
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "translation_not_deletable"
+    assert "不能删除" in response.json()["detail"]["message"]
     assert source.is_file()
     assert client.get(f"/api/translations/{created['id']}").status_code == 200
 
@@ -134,3 +196,53 @@ def test_upload_creates_managed_source_pdf(client):
 
     paper_dir = client.app.state.settings.data_dir / "papers" / created["id"]
     assert (paper_dir / "source.pdf").read_bytes().startswith(b"%PDF-")
+
+
+def _age(client, translation_id: str, hour: int) -> None:
+    with client.app.state.session_factory() as session:
+        stored = session.get(Translation, translation_id)
+        stored.created_at = datetime(2026, 1, 1, hour, tzinfo=timezone.utc)
+        session.commit()
+
+
+def test_queue_positions_follow_arrival_order(client):
+    later = _create_url_translation(client).json()
+    sooner = _create_url_translation(client).json()
+    # created_at alone must decide, not insertion order.
+    _age(client, later["id"], 2)
+    _age(client, sooner["id"], 1)
+
+    listed = {
+        item["id"]: item["queue_position"]
+        for item in client.get("/api/translations").json()
+    }
+    assert listed == {sooner["id"]: 1, later["id"]: 2}
+    assert client.get(f"/api/translations/{sooner['id']}").json()["queue_position"] == 1
+
+
+def test_queue_endpoint_reports_the_running_job_and_waiting_list(client):
+    running = _create_url_translation(client).json()
+    waiting = _create_url_translation(client).json()
+    _age(client, running["id"], 1)
+    _age(client, waiting["id"], 2)
+    with client.app.state.session_factory() as session:
+        session.get(Translation, running["id"]).status = "ocr"
+        session.commit()
+
+    queue = client.get("/api/translations/queue").json()
+
+    assert queue["active"]["id"] == running["id"]
+    assert queue["active"]["queue_position"] is None
+    assert [item["id"] for item in queue["waiting"]] == [waiting["id"]]
+    assert queue["waiting"][0]["queue_position"] == 1
+
+
+def test_finished_translation_has_no_queue_position(client):
+    created = _create_url_translation(client).json()
+    assert created["queue_position"] == 1
+
+    with client.app.state.session_factory() as session:
+        session.get(Translation, created["id"]).status = "completed"
+        session.commit()
+
+    assert client.get(f"/api/translations/{created['id']}").json()["queue_position"] is None

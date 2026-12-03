@@ -12,11 +12,23 @@ const LABELS: Record<TranslationStatus, string> = {
   failed: "失败",
 };
 
-export function StatusBadge({ status }: { status: TranslationStatus }) {
+export function StatusBadge({
+  status,
+  queuePosition,
+}: {
+  status: TranslationStatus;
+  queuePosition?: number | null;
+}) {
+  // Only one job runs at a time, so a queued paper's place in line is the
+  // most useful thing to show next to its status.
+  const label =
+    status === "queued" && queuePosition
+      ? `${LABELS[status]} · 第 ${queuePosition} 位`
+      : LABELS[status];
   return (
     <span className={`status-badge status-${status}`}>
       <span className="status-dot" aria-hidden="true" />
-      {LABELS[status]}
+      {label}
     </span>
   );
 }
