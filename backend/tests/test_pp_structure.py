@@ -200,6 +200,46 @@ def test_single_column_figure_crop_includes_caption():
     assert figure.crop_bbox[3] <= 680
 
 
+def test_inline_formulas_inside_caption_stay_in_the_figure_crop():
+    page = {
+        "width": 1530,
+        "height": 1980,
+        "parsing_res_list": [
+            _block("chart", [187, 522, 1322, 946], order=0),
+            _block("figure_title", [171, 965, 1350, 1042], order=1),
+            _block("formula", [622, 992, 807, 1017], order=2),
+            _block("formula", [1034, 992, 1138, 1018], order=3),
+            _block("formula", [174, 994, 234, 1014], order=4),
+            _block("text", [169, 1097, 1351, 1231], order=5),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["figure", "text"]
+    figure = regions[0]
+    assert figure.crop_bbox is not None
+    assert figure.crop_bbox[3] >= 1042
+    assert getattr(figure, "crop_mask_bboxes", ()) == ()
+
+
+def test_display_formula_below_caption_is_kept():
+    page = {
+        "width": 1000,
+        "height": 1400,
+        "parsing_res_list": [
+            _block("image", [100, 100, 900, 500], "", 0),
+            _block("figure_title", [250, 520, 750, 560], "", 1),
+            _block("formula", [300, 600, 700, 660], "", 2),
+            _block("text", [80, 680, 920, 760], "", 3),
+        ],
+    }
+
+    regions = parse_pp_structure_page(page)
+
+    assert [region.kind for region in regions] == ["figure", "formula", "text"]
+
+
 def test_side_by_side_table_includes_caption_and_masks_notes():
     page = {
         "width": 1000,

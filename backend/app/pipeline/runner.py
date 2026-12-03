@@ -51,6 +51,10 @@ def _empty_stage(_status: str, _progress: int) -> None:
     return None
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _normalize_ocr_text(kind: str, text: str) -> str:
     normalized = text.strip()
     if kind in {"title", "heading"}:
@@ -95,8 +99,26 @@ class PaperTranslationPipeline:
         self.translator = translator or TranslationEngine(
             HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B")
         )
+        self.keep_models_loaded = _env_flag("PAPERTRANS_KEEP_MODELS_LOADED")
 
     def run(
+        self,
+        translation_id: str,
+        on_stage: StageCallback = _empty_stage,
+    ) -> None:
+        """Process one paper and always hand the VRAM back when done.
+
+        The pipeline instance is created once per server process, so every model
+        it touches stays reachable through ``self`` until it is explicitly
+        dropped. Releasing in ``finally`` covers the failure path too: a crashed
+        run used to keep both the OCR and the translation weights resident.
+        """
+        try:
+            self._run(translation_id, on_stage)
+        finally:
+            self._release_models()
+
+    def _run(
         self,
         translation_id: str,
         on_stage: StageCallback = _empty_stage,
@@ -692,12 +714,29 @@ class PaperTranslationPipeline:
             crop.save(output_path)
         return relative_path
 
+    def _release_models(self) -> None:
+        self._release_ocr_models()
+        if not self.keep_models_loaded:
+            self._release_translation_model()
+
     def _release_ocr_models(self) -> None:
         unload_layout = getattr(self.layout_detector, "unload", None)
         if callable(unload_layout):
             unload_layout()
         if self.ocr_engine is not None:
-            self.ocr_engine.unload()
+            unload_ocr = getattr(self.ocr_engine, "unload", None)
+            if callable(unload_ocr):
+                unload_ocr()
+        self._clear_cuda_cache()
+
+    def _release_translation_model(self) -> None:
+        unload = getattr(self.translator, "unload", None)
+        if callable(unload):
+            unload()
+        self._clear_cuda_cache()
+
+    @staticmethod
+    def _clear_cuda_cache() -> None:
         gc.collect()
         try:
             import torch

@@ -1467,3 +1467,106 @@ def test_visual_crop_masks_excluded_regions(tmp_path: Path):
 
     with Image.open(tmp_path / relative_path) as cropped:
         assert cropped.getpixel((60, 60)) == (255, 255, 255)
+
+
+def _make_release_fixture(client, tmp_path: Path, *, ocr_raises: bool):
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        translation = Translation(
+            title="Release paper",
+            source_kind="upload",
+            source_value="release.pdf",
+            source_pdf_path="source.pdf",
+            target_language_code="zh",
+            target_language_name_zh="中文",
+            target_language_name_en="Chinese",
+            status="rendering",
+        )
+        session.add(translation)
+        session.commit()
+        translation_id = translation.id
+
+    paper_dir = client.app.state.settings.data_dir / "papers" / translation_id
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "source.pdf").write_bytes(b"%PDF-1.7")
+    page_path = tmp_path / "page.png"
+    Image.new("RGB", (100, 100), "white").save(page_path)
+
+    released: dict[str, int] = {"layout": 0, "ocr": 0, "translator": 0}
+
+    class ReleaseRenderer:
+        def render(self, _pdf_path, _output_dir):
+            return [RenderedPage(1, page_path, 100, 100, "")]
+
+    class ReleaseLayout:
+        def detect(self, _page):
+            return [LayoutRegion("text", (0, 0, 100, 100), 1.0)]
+
+        def unload(self):
+            released["layout"] += 1
+
+    class ReleaseOcr:
+        def recognize(self, _page_image, _region, *, page=None, exclude_bboxes=()):
+            if ocr_raises:
+                raise RuntimeError("OCR model failed")
+            return "Hello world."
+
+        def unload(self):
+            released["ocr"] += 1
+
+    class ReleaseTranslator:
+        def translate(self, text, _target):
+            return f"译:{text}"
+
+        def unload(self):
+            released["translator"] += 1
+
+    pipeline = PaperTranslationPipeline(
+        session_factory=session_factory,
+        data_dir=client.app.state.settings.data_dir,
+        project_root=tmp_path,
+        renderer=ReleaseRenderer(),
+        layout_detector=ReleaseLayout(),
+        ocr_engine=ReleaseOcr(),
+        translator=TranslationEngine(ReleaseTranslator()),
+    )
+    return pipeline, translation_id, released
+
+
+def test_pipeline_releases_models_after_successful_run(client, tmp_path: Path):
+    pipeline, translation_id, released = _make_release_fixture(
+        client, tmp_path, ocr_raises=False
+    )
+
+    pipeline.run(translation_id)
+
+    # The translator holds the 7B weights, so it has to be released as well.
+    assert released["translator"] == 1
+    assert released["layout"] >= 1
+    assert released["ocr"] >= 1
+
+
+def test_pipeline_releases_models_when_run_raises(client, tmp_path: Path):
+    pipeline, translation_id, released = _make_release_fixture(
+        client, tmp_path, ocr_raises=True
+    )
+
+    with pytest.raises(RuntimeError, match="OCR model failed"):
+        pipeline.run(translation_id)
+
+    # A crashed run must not leave the weights resident.
+    assert released["translator"] == 1
+    assert released["layout"] >= 1
+    assert released["ocr"] >= 1
+
+
+def test_pipeline_can_keep_models_loaded(client, tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PAPERTRANS_KEEP_MODELS_LOADED", "1")
+    pipeline, translation_id, released = _make_release_fixture(
+        client, tmp_path, ocr_raises=False
+    )
+
+    pipeline.run(translation_id)
+
+    assert released["translator"] == 0
+    assert released["ocr"] >= 1

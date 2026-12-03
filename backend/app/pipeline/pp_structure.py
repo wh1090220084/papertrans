@@ -6,6 +6,7 @@ import types
 from pathlib import Path
 
 from app.pipeline.layout import (
+    _box_area,
     _consolidate_visual_boxes,
     _intersection_ratio,
     _is_page_number,
@@ -251,6 +252,30 @@ def _visual_crop_bbox(
     return crop
 
 
+def _is_inline_formula_of_caption(
+    formula: LayoutRegion,
+    captions: list[LayoutRegion],
+) -> bool:
+    """Tell whether PP-Structure cut a formula out of a caption's text line.
+
+    The detector sometimes segments the inline math inside a caption into its
+    own ``formula`` block. Captions are exported as part of the visual crop, so
+    such a formula is already visible inside the image: translating it again
+    would duplicate it as a display equation, and masking it out of the crop
+    would punch a white hole into the caption.
+    """
+    formula_area = _box_area(formula.bbox)
+    if formula_area <= 0:
+        return False
+    for caption in captions:
+        caption_area = _box_area(caption.bbox)
+        if caption_area <= 0 or formula_area > caption_area * 0.5:
+            continue
+        if _intersection_ratio(formula.bbox, caption.bbox) >= 0.8:
+            return True
+    return False
+
+
 def _caption_candidate_score(
     caption: LayoutRegion,
     visual_box: tuple[float, float, float, float],
@@ -328,6 +353,19 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
             )
         )
 
+    caption_regions = [
+        region for _order, region in text_regions if region.kind == "caption"
+    ]
+    if caption_regions:
+        text_regions = [
+            (order, region)
+            for order, region in text_regions
+            if not (
+                region.kind == "formula"
+                and _is_inline_formula_of_caption(region, caption_regions)
+            )
+        ]
+
     table_boxes = [
         block["bbox"] for block in visual_blocks if block["kind"] == "table"
     ]
@@ -382,38 +420,42 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
         assigned_captions[(kind, bbox)] = (order, caption)
         assigned_caption_ids.add(id(caption))
 
-    visual_regions: list[LayoutRegion] = []
+    crop_boxes: list[tuple[float, float, float, float]] = []
     for kind, bbox in consolidated_boxes:
         caption_item = assigned_captions.get((kind, bbox))
         caption_box = caption_item[1].bbox if caption_item is not None else None
-        crop_bbox = _visual_crop_bbox(
-            bbox,
-            caption_box,
-            text_regions,
-            width,
-            height,
-        )
-        visual_regions.append(
-            LayoutRegion(
-                kind=kind,
-                bbox=bbox,
-                confidence=1.0,
-                crop_bbox=crop_bbox,
-                crop_mask_bboxes=_crop_mask_bboxes(
-                    crop_bbox,
-                    caption_box,
-                    text_regions,
-                ),
+        crop_boxes.append(
+            _visual_crop_bbox(
+                bbox,
+                caption_box,
+                text_regions,
+                width,
+                height,
             )
         )
 
-    visual_boxes = [region.bbox for region in visual_regions]
+    visual_boxes = [bbox for _kind, bbox in consolidated_boxes]
     filtered_text = [
         (order, region)
         for order, region in text_regions
         if id(region) not in assigned_caption_ids
         and not any(_intersection_ratio(region.bbox, box) > 0.25 for box in visual_boxes)
     ]
+
+    visual_regions: list[LayoutRegion] = []
+    for (kind, bbox), crop_bbox in zip(consolidated_boxes, crop_boxes, strict=True):
+        visual_regions.append(
+            LayoutRegion(
+                kind=kind,
+                bbox=bbox,
+                confidence=1.0,
+                crop_bbox=crop_bbox,
+                # Only text that survives next to the image may be blanked out.
+                # Anything swallowed by the visual box is dropped from the text
+                # and has to stay readable inside the crop.
+                crop_mask_bboxes=_crop_mask_bboxes(crop_bbox, None, filtered_text),
+            )
+        )
     ordered_region_values = _order_regions_for_reading(
         [region for _order, region in filtered_text] + visual_regions,
         width,
@@ -462,7 +504,7 @@ def parse_pp_structure_page(page: dict) -> list[LayoutRegion]:
 
 
 class PPStructureV3Analyzer:
-    cache_version = "pp-structure-layout-v3"
+    cache_version = "pp-structure-layout-v4"
 
     def __init__(self, *, device: str = "cpu") -> None:
         self.device = device

@@ -792,6 +792,72 @@ def test_keeps_distinct_short_display_formula_near_similar_inline_symbol():
     assert "$$\nL_{box}\n$$" in markdown
 
 
+def test_skips_inline_formula_far_into_the_following_page_after_merge():
+    blocks = [
+        Block(
+            kind="paragraph",
+            source_text=(
+                r"Once estimated, \(a_T, b_T, a_{\Delta}, b_{\Delta}\) are fixed "
+                r"throughout CGPO."
+            ),
+            translated_text=(
+                r"一旦估计完成，\(a_T, b_T, a_{\Delta}, b_{\Delta}\) 在 CGPO "
+                r"期间保持不变。"
+            ),
+            asset_path=None,
+            page_number=15,
+        )
+    ]
+    blocks.extend(
+        Block(
+            kind="formula",
+            source_text=rf"$$z_{{{index}}} = {index}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=16,
+        )
+        for index in range(8)
+    )
+    blocks.append(
+        Block(
+            kind="formula",
+            source_text=r"$$a_{\Delta}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=16,
+        )
+    )
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "$$\na_{\\Delta}\n$$" not in markdown
+    assert markdown.count(r"a_{\Delta}") == 1
+
+
+def test_skips_table_equation_row_fragment():
+    blocks = [
+        Block(
+            kind="formula",
+            source_text=r"$$\begin{array}{c} F_{1} \\ \hline \end{array}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=39,
+        ),
+        Block(
+            kind="formula",
+            source_text=r"$$F_{1}^{CDM} = \frac{2PR}{P+R}$$",
+            translated_text=None,
+            asset_path=None,
+            page_number=39,
+        ),
+    ]
+
+    markdown = assemble_markdown("Paper", blocks, "")
+
+    assert "\\hline" not in markdown
+    assert "F_{1}^{CDM} = \\frac{2PR}{P+R}" in markdown
+
+
 def test_sentence_like_heading_is_emitted_as_paragraph():
     block = Block(
         kind="heading",

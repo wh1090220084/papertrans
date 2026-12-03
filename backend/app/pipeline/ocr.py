@@ -241,5 +241,9 @@ class XiaomiOcrEngine:
             pass
 
     def unload(self) -> None:
+        model, processor = self._model, self._processor
         self._model = None
         self._processor = None
+        del model
+        del processor
+        self._clear_cuda_cache()

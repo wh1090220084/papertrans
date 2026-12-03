@@ -1,3 +1,4 @@
+import gc
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -76,6 +77,38 @@ class HyMtTranslator:
             self.tokenizer, self.model = self._load_components()
         return self.tokenizer, self.model
 
+    def unload(self) -> None:
+        """Drop the weights so the VRAM goes back to the driver.
+
+        ``Hy-MT3-7B`` is roughly 15 GB in bf16. The pipeline object lives for the
+        whole server process, so without an explicit drop the weights stay
+        resident long after the last job finished.
+        """
+        model, tokenizer = self.model, self.tokenizer
+        if model is None and tokenizer is None:
+            return
+        self.model = None
+        self.tokenizer = None
+        del model
+        del tokenizer
+        gc.collect()
+        self._clear_cuda()
+
+    @staticmethod
+    def _clear_cuda() -> None:
+        try:
+            import torch
+        except ImportError:
+            return
+        if not torch.cuda.is_available():
+            return
+        try:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        except Exception:  # noqa: BLE001 - releasing is best effort
+            pass
+
     def translate(self, text: str, target: Language) -> str:
         tokenizer, model = self._load()
         messages = [
@@ -140,6 +173,12 @@ class TranslationEngine:
         if callable(self.translator):
             return self.translator(text, target)
         return self.translator.translate(text, target)
+
+    def unload(self) -> None:
+        """Ask the backing translator to release its weights, if it can."""
+        unload = getattr(self.translator, "unload", None)
+        if callable(unload):
+            unload()
 
     def translate_block(self, source_text: str, target: Language) -> str:
         protected = protect_spans(source_text)

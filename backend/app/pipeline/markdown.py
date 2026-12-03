@@ -33,10 +33,17 @@ _MATH_STYLE_COMMAND = re.compile(
     r"(?![A-Za-z])"
 )
 _MAX_INLINE_FORMULA_LENGTH = 80
-_ADJACENT_PAGE_WINDOW = 6
+_ADJACENT_PAGE_WINDOW = 12
 _FUZZY_COVERAGE = 0.75
 _SHORT_FORMULA_LENGTH = 8
 _SHORT_FUZZY_COVERAGE = 0.6
+_ARRAY_FRAGMENT = re.compile(
+    r"\\begin\{array\}\s*\{[^{}]*\}\s*(?P<content>[\s\S]*?)"
+    r"\s*\\hline\s*\\end\{array\}"
+)
+_ARRAY_FRAGMENT_RELATION = re.compile(
+    r"=|\\leq|\\geq|\\leqslant|\\geqslant|\\approx|\\propto|\\in(?![A-Za-z])"
+)
 
 
 def _safe_asset_path(asset_path: str) -> str:
@@ -206,6 +213,25 @@ def _is_math_display_block(block: Block) -> bool:
     if not source_text or not _is_display_formula(source_text):
         return False
     return _text_only_display_content(source_text) is None
+
+
+def _is_equation_fragment(formula_body: str) -> bool:
+    """Detect a single row that was cut out of a table-like equation.
+
+    PP-Structure sometimes returns the ``\\begin{array}{c} X \\\\ \\hline
+    \\end{array}`` slice of a multi-row equation as its own formula block. Such a
+    row carries no relation on its own, so rendering it as a display equation
+    only adds a stray symbol followed by a rule.
+    """
+    match = _ARRAY_FRAGMENT.fullmatch(" ".join(formula_body.split()))
+    if match is None:
+        return False
+    content = match.group("content").rstrip()
+    if content.endswith("\\\\"):
+        content = content[:-2].rstrip()
+    if not content or "\\\\" in content:
+        return False
+    return _ARRAY_FRAGMENT_RELATION.search(content) is None
 
 
 def _format_display_block(block: Block) -> str | None:
@@ -492,6 +518,8 @@ def assemble_markdown(title: str, blocks: list[Block], asset_prefix: str) -> str
             formula = (block.source_text or block.translated_text or "").strip()
             if formula:
                 formula_body = _formula_body(block)
+                if _is_equation_fragment(formula_body):
+                    continue
                 if _is_duplicate_inline_formula(
                     blocks,
                     block_index,
