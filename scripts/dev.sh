@@ -107,36 +107,81 @@ pgid_of() {
   printf '%s' "${pgid}"
 }
 
+# 没有独立进程组可用时（ps 读不到 PGID）的兜底：
+# 先杀子进程再杀自己——父进程一退，子进程会被 init 收养，就再也找不回来了。
+kill_tree() {
+  local pid="$1" sig="$2" kid
+  for kid in $(ps -ef 2>/dev/null | awk -v p="${pid}" '$3 == p { print $2 }'); do
+    kill_tree "${kid}" "${sig}"
+  done
+  kill "-${sig}" "${pid}" 2>/dev/null || true
+}
+
 SELF_PGID="$(pgid_of $$)"
 
 API_PID=""
 API_PGID=""
 WEB_PID=""
 WEB_PGID=""
-WEB_LOG=""
+
+# 有独立进程组就整组发信号（一次覆盖 uvicorn --reload、npm + vite），
+# 否则退化成按父子关系递归，两种方式都不会只清掉一半。
+signal_job() {
+  local pgid="$1" pid="$2" sig="$3"
+  if [[ -n "${pgid}" && "${pgid}" != "${SELF_PGID}" ]]; then
+    kill "-${sig}" "-${pgid}" 2>/dev/null || kill_tree "${pid}" "${sig}"
+  else
+    kill_tree "${pid}" "${sig}"
+  fi
+}
+
+job_port_free() {
+  local port="$1"
+  [[ -n "${port}" && -n "${PYTHON:-}" ]] || return 0
+  ! port_in_use "${port}"
+}
 
 stop_job() {
-  local pgid="$1" pid="$2" label="$3"
+  local pgid="$1" pid="$2" label="$3" port="${4:-}"
   [[ -n "${pid}" ]] || return 0
-  kill -0 "${pid}" 2>/dev/null || return 0
+  # 不能因为主进程已经退出就跳过：npm 退了 vite 还可能在跑，uvicorn 的
+  # reload 子进程也会在主进程死后继续占端口。
   info "正在停止${label}（pid ${pid}）"
-  # 已经有独立进程组就整组收掉（uvicorn --reload、npm+vite 都会起子进程）；
-  # 否则至少杀掉主进程，避免只清理一半。
-  if [[ -n "${pgid}" && "${pgid}" != "${SELF_PGID}" ]]; then
-    kill -TERM "-${pgid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
-  else
-    kill -TERM "${pid}" 2>/dev/null || true
+  signal_job "${pgid}" "${pid}" TERM
+
+  local i
+  for i in $(seq 1 10); do
+    sleep 0.3
+    if ! kill -0 "${pid}" 2>/dev/null && job_port_free "${port}"; then
+      break
+    fi
+  done
+
+  if kill -0 "${pid}" 2>/dev/null || ! job_port_free "${port}"; then
+    warn "${label}没有在 3 秒内退出，强制结束"
+    signal_job "${pgid}" "${pid}" KILL
+    sleep 0.2
+  fi
+
+  if ! job_port_free "${port}"; then
+    warn "${label}仍占用端口 ${port}，请手动检查：ps -ef | grep ${port}"
   fi
   wait "${pid}" 2>/dev/null || true
 }
 
+CLEANED=0
 cleanup() {
   local code=$?
-  stop_job "${WEB_PGID}" "${WEB_PID}" "前端"
-  stop_job "${API_PGID}" "${API_PID}" "后端"
+  # TERM/INT 触发一次后 exit 又会触发 EXIT trap，这里只让第一次真正干活
+  if [[ "${CLEANED}" == "1" ]]; then
+    exit "${code}"
+  fi
+  CLEANED=1
+  stop_job "${WEB_PGID}" "${WEB_PID}" "前端" "${WEB_PORT}"
+  stop_job "${API_PGID}" "${API_PID}" "后端" "${API_PORT}"
   exit "${code}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT INT TERM HUP
 
 PYTHON="$(pick_python || true)"
 if [[ -z "${PYTHON}" ]]; then
@@ -189,16 +234,15 @@ if [[ "${RELOAD}" != "0" ]]; then
 fi
 
 info "启动后端：http://${DISPLAY_HOST}:${API_PORT}（日志 logs/api.log）"
-if command -v setsid >/dev/null 2>&1; then
-  # 独立进程组，停止时能连 uvicorn 的 reload 子进程一起收掉；
-  # 注意 macOS 没有 setsid，那时会退化成只杀主进程。
-  setsid "${PYTHON}" "${backend_args[@]}" >"${API_LOG}" 2>&1 &
-  API_PID=$!
-  API_PGID="$(pgid_of "${API_PID}")"
-else
-  "${PYTHON}" "${backend_args[@]}" >"${API_LOG}" 2>&1 &
-  API_PID=$!
-fi
+# 用作业控制给后台任务单独分一个进程组（set -m 在无终端的脚本里同样生效）。
+# 有了进程组，收尾时一条 kill -TERM -PGID 就能连 uvicorn --reload 的子进程一起收掉；
+# 主进程即便被 kill -9，只要组里还有成员，组号依然有效。比依赖 setsid 更通用
+# （macOS 没有 setsid），也不用担心 setsid 被替换成不建组的实现。
+set -m
+"${PYTHON}" "${backend_args[@]}" >"${API_LOG}" 2>&1 &
+API_PID=$!
+set +m
+API_PGID="$(pgid_of "${API_PID}")"
 
 for _ in $(seq 1 120); do
   if ! kill -0 "${API_PID}" 2>/dev/null; then
