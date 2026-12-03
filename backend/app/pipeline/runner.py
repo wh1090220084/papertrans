@@ -55,6 +55,14 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 def _normalize_ocr_text(kind: str, text: str) -> str:
     normalized = text.strip()
     if kind in {"title", "heading"}:
@@ -96,8 +104,10 @@ class PaperTranslationPipeline:
                 batch_size=ocr_batch_size,
             )
         self.ocr_engine = ocr_engine
+        self.translate_batch_size = _env_int("PAPERTRANS_TRANSLATE_BATCH", 8)
         self.translator = translator or TranslationEngine(
-            HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B")
+            HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B"),
+            batch_size=self.translate_batch_size,
         )
         self.keep_models_loaded = _env_flag("PAPERTRANS_KEEP_MODELS_LOADED")
 
@@ -178,19 +188,48 @@ class PaperTranslationPipeline:
         self._release_ocr_models()
 
         translated_records: list[tuple[TranslationBlock, Block]] = []
-        total_text = max(1, sum(1 for record, _block in records if record.kind not in {"figure", "table", "formula"}))
-        translated_index = 0
+        text_records = [
+            (record, block)
+            for record, block in records
+            if record.kind not in {"figure", "table", "formula"}
+        ]
+        pending = [
+            (record, block)
+            for record, block in text_records
+            if (record.source_text or "").strip() and not record.translated_text
+        ]
+        total_text = max(1, len(text_records))
+        done_text = len(text_records) - len(pending)
+        for start in range(0, len(pending), self.translate_batch_size):
+            chunk = pending[start : start + self.translate_batch_size]
+            texts = [(record.source_text or "") for record, _block in chunk]
+            try:
+                translations = self.translator.translate_blocks(texts, language)
+            except Exception:
+                # A batch can fail as a whole (one bad row, or the batch no
+                # longer fits in VRAM). Retry block by block so the blocks that
+                # do succeed stay saved for the next attempt.
+                for record, _block in chunk:
+                    record.translated_text = self.translator.translate_block(
+                        record.source_text or "", language
+                    )
+                    self._save_translated_block(record)
+                    done_text += 1
+                    on_stage("translating", 35 + round(50 * done_text / total_text))
+                continue
+            for (record, _block), translated_text in zip(chunk, translations, strict=True):
+                record.translated_text = translated_text
+                self._save_translated_block(record)
+            done_text += len(chunk)
+            on_stage("translating", 35 + round(50 * done_text / total_text))
+
         for record, block in records:
             if record.kind in {"figure", "table", "formula"}:
                 translated_records.append((record, block))
                 continue
-            source_text = record.source_text or ""
-            if source_text.strip() and not record.translated_text:
-                record.translated_text = self.translator.translate_block(source_text, language)
-                self._save_translated_block(record)
-            translated_index += 1
-            on_stage("translating", 35 + round(50 * translated_index / total_text))
-            translated_records.append((record, self._translated_block(block, record.translated_text)))
+            translated_records.append(
+                (record, self._translated_block(block, record.translated_text))
+            )
 
         on_stage("assembling", 90)
         first_title = next(

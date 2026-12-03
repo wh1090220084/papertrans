@@ -14,7 +14,10 @@ Start-Process `
         "--app-dir", (Join-Path $root "backend"),
         "--host", "127.0.0.1",
         "--port", "8000",
-        "--reload"
+        "--reload",
+        # 只监听后端源码。默认会监听整个工作目录，改 README 或写临时文件
+        # 都会重启 API，而重启会把正在跑的任务重新排队（attempts 递增）。
+        "--reload-dir", (Join-Path $root "backend")
     ) `
     -WorkingDirectory $root `
     -WindowStyle Hidden

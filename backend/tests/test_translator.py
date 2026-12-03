@@ -119,7 +119,66 @@ def test_translation_engine_falls_back_to_segment_translation():
     result = engine.translate_block("Hello [1] world", get_language("vi"))
 
     assert result == "translated:Hello [1] translated:world"
-    assert translator.calls >= 4
+    # One attempt plus the two segments. The old code retried the identical
+    # prompt first, which greedy decoding answers identically - pure waste.
+    assert translator.calls == 3
+
+
+def test_translation_engine_retries_with_strict_prompt_before_segments():
+    class StrictAwareTranslator:
+        def __init__(self):
+            self.strict_calls: list[bool] = []
+
+        def translate(self, text, _target, *, strict=False):
+            self.strict_calls.append(strict)
+            if "[[PT_" in text and not strict:
+                return "Placeholder was removed"
+            return text
+
+    translator = StrictAwareTranslator()
+    engine = TranslationEngine(translator)
+
+    assert engine.translate_block("Hello [1] world", get_language("vi")) == "Hello [1] world"
+    assert translator.strict_calls == [False, True]
+
+
+def test_translation_engine_batches_blocks_and_keeps_order():
+    class BatchTranslator:
+        def __init__(self):
+            self.batches: list[list[str]] = []
+
+        def translate(self, _text, _target):
+            raise AssertionError("batched translator must not be called per block")
+
+        def translate_batch(self, texts, _target):
+            self.batches.append(list(texts))
+            return [f"t:{text}" for text in texts]
+
+    translator = BatchTranslator()
+    engine = TranslationEngine(translator, batch_size=2)
+
+    assert engine.translate_blocks(["a", "b", "c"], get_language("vi")) == [
+        "t:a",
+        "t:b",
+        "t:c",
+    ]
+    assert translator.batches == [["a", "b"], ["c"]]
+
+
+def test_translation_engine_falls_back_when_a_batch_fails():
+    class ExplodingBatch:
+        def translate(self, text, _target):
+            return f"one:{text}"
+
+        def translate_batch(self, _texts, _target):
+            raise RuntimeError("CUDA out of memory")
+
+    engine = TranslationEngine(ExplodingBatch(), batch_size=4)
+
+    assert engine.translate_blocks(["a", "b"], get_language("vi")) == [
+        "one:a",
+        "one:b",
+    ]
 
 
 def test_translation_engine_survives_model_underscore_normalization():
@@ -175,3 +234,23 @@ def test_model_failure_is_wrapped():
     engine = TranslationEngine(Broken())
     with pytest.raises(TranslationError, match="translation"):
         engine.translate_block("Hello", get_language("vi"))
+
+
+def test_prompt_ids_encodes_rendered_template_to_ids():
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=True):
+            # The real template returns token *strings* for tokenize=True; the
+            # adapter must render first and encode afterwards.
+            assert tokenize is False
+            return "PROMPT|" + messages[0]["content"]
+
+        def __call__(self, text, add_special_tokens=True):
+            assert add_special_tokens is False
+            assert text.startswith("PROMPT|")
+            return {"input_ids": [11, 22, 33]}
+
+    translator = HyMtTranslator("/nonexistent")
+
+    ids = translator._prompt_ids(FakeTokenizer(), "hello", get_language("vi"), strict=False)
+
+    assert ids == [11, 22, 33]

@@ -1,4 +1,5 @@
 import gc
+import inspect
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -22,7 +23,12 @@ class Translator(Protocol):
     def translate(self, text: str, target: Language) -> str: ...
 
 
-def build_translation_prompt(source_text: str, target: Language) -> str:
+def build_translation_prompt(
+    source_text: str,
+    target: Language,
+    *,
+    strict: bool = False,
+) -> str:
     instruction = (
         f"将以下文本翻译为{target.zh_name}，注意只需要输出翻译后的结果，不要额外解释：\n\n"
     )
@@ -31,6 +37,14 @@ def build_translation_prompt(source_text: str, target: Language) -> str:
             "必须原样保留所有 [[PT_...]] 占位标记，"
             "不要删除、改写、翻译或调整顺序。"
             "\n\n"
+        )
+    if strict:
+        # A second attempt with the identical prompt is useless: greedy decoding
+        # is deterministic, so the model returns the same broken placeholder set.
+        # Changing the instruction is what actually gives the retry a chance.
+        instruction = (
+            "严格模式：逐字检查输出中的每一个 [[PT_...]] 标记，"
+            "必须与输入中的标记一字不差、数量一致、顺序一致。\n" + instruction
         )
     return instruction + source_text
 
@@ -109,12 +123,12 @@ class HyMtTranslator:
         except Exception:  # noqa: BLE001 - releasing is best effort
             pass
 
-    def translate(self, text: str, target: Language) -> str:
+    def translate(self, text: str, target: Language, *, strict: bool = False) -> str:
         tokenizer, model = self._load()
         messages = [
             {
                 "role": "user",
-                "content": build_translation_prompt(text, target),
+                "content": build_translation_prompt(text, target, strict=strict),
             }
         ]
         inputs = tokenizer.apply_chat_template(
@@ -136,6 +150,95 @@ class HyMtTranslator:
         if not result:
             raise TranslationError("Translation model returned empty output")
         return result
+
+    def translate_batch(
+        self,
+        texts: list[str],
+        target: Language,
+        *,
+        strict: bool = False,
+    ) -> list[str]:
+        """Translate several blocks in one greedy pass.
+
+        One block per forward pass leaves the GPU almost idle: on a 3090 the
+        single-stream decode is bound by weight reads, so batching 4-8 blocks
+        costs barely more than one. Padding is done by hand on the left so every
+        row shares the same prompt length and the decoded slice lines up.
+        """
+        if not texts:
+            return []
+        if len(texts) == 1:
+            return [self.translate(texts[0], target, strict=strict)]
+        tokenizer, model = self._load()
+        id_lists = [
+            self._prompt_ids(tokenizer, text, target, strict=strict) for text in texts
+        ]
+
+        import torch
+
+        width = max(len(ids) for ids in id_lists)
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = tokenizer.eos_token_id
+        input_ids = torch.full((len(id_lists), width), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((len(id_lists), width), dtype=torch.long)
+        for row, ids in enumerate(id_lists):
+            input_ids[row, width - len(ids) :] = torch.tensor(ids, dtype=torch.long)
+            attention_mask[row, width - len(ids) :] = 1
+        input_ids = input_ids.to(model.device)
+        attention_mask = attention_mask.to(model.device)
+
+        with torch.inference_mode():
+            output = model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                pad_token_id=pad_id,
+            )
+        new_tokens = output[:, width:]
+        results = [
+            tokenizer.decode(row, skip_special_tokens=True).strip()
+            for row in new_tokens
+        ]
+        empty = [index for index, text in enumerate(results) if not text]
+        if empty:
+            raise TranslationError(
+                f"Translation model returned empty output for rows {empty}"
+            )
+        return results
+
+    def _prompt_ids(
+        self,
+        tokenizer: Any,
+        text: str,
+        target: Language,
+        *,
+        strict: bool,
+    ) -> list[int]:
+        rendered = tokenizer.apply_chat_template(
+            [
+                {
+                    "role": "user",
+                    "content": build_translation_prompt(text, target, strict=strict),
+                }
+            ],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        # ``tokenize=True`` hands back token strings for this template, so encode
+        # the rendered text explicitly to get ids.
+        return list(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+
+
+def _accepts_strict(translator: Translator | Callable[[str, Language], str]) -> bool:
+    if callable(translator) and not hasattr(translator, "translate"):
+        return False
+    try:
+        parameters = inspect.signature(translator.translate).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return "strict" in parameters
 
 
 def _split_text(text: str, max_chars: int) -> list[str]:
@@ -165,13 +268,18 @@ class TranslationEngine:
         translator: Translator | Callable[[str, Language], str],
         *,
         max_chars: int = 3000,
+        batch_size: int = 4,
     ) -> None:
         self.translator = translator
         self.max_chars = max_chars
+        self.batch_size = max(1, batch_size)
+        self._supports_strict = _accepts_strict(translator)
 
-    def _translate(self, text: str, target: Language) -> str:
+    def _translate(self, text: str, target: Language, *, strict: bool = False) -> str:
         if callable(self.translator):
             return self.translator(text, target)
+        if strict and self._supports_strict:
+            return self.translator.translate(text, target, strict=True)
         return self.translator.translate(text, target)
 
     def unload(self) -> None:
@@ -181,33 +289,93 @@ class TranslationEngine:
             unload()
 
     def translate_block(self, source_text: str, target: Language) -> str:
-        protected = protect_spans(source_text)
+        return self.translate_blocks([source_text], target)[0]
+
+    def translate_blocks(self, texts: list[str], target: Language) -> list[str]:
+        """Translate several blocks, batching the model calls.
+
+        A paper is mostly short paragraphs. Running one greedy pass per block
+        leaves the GPU waiting on weight reads for every single block; grouping
+        them into batches of ``batch_size`` amortises that cost.
+        """
+        results: list[str] = []
+        for start in range(0, len(texts), self.batch_size):
+            results.extend(
+                self._translate_chunk(texts[start : start + self.batch_size], target)
+            )
+        return results
+
+    def _translate_chunk(self, texts: list[str], target: Language) -> list[str]:
+        if not texts:
+            return []
+        protected = [protect_spans(text) for text in texts]
+        parts: list[str] = []
+        owners: list[int] = []
+        for index, item in enumerate(protected):
+            for part in _split_text(item.text, self.max_chars):
+                parts.append(part)
+                owners.append(index)
+
         try:
-            try:
-                return self._translate_protected(protected, target)
-            except PlaceholderError:
-                try:
-                    return self._translate_protected(protected, target)
-                except PlaceholderError:
-                    translated = self._translate_segments(protected, target)
-                    return restore_spans(translated, protected)
+            translated_parts = self._translate_parts(parts, target)
         except TranslationError:
             raise
         except Exception as exc:
             raise TranslationError(f"translation failed: {exc}") from exc
 
-    def _translate_protected(
-        self,
-        protected: ProtectedText,
-        target: Language,
-    ) -> str:
-        translated_parts = [
-            self._translate(part, target).strip()
-            for part in _split_text(protected.text, self.max_chars)
-        ]
-        translated = strip_prompt_echo(
-            "\n".join(part for part in translated_parts if part)
-        )
+        grouped: list[list[str]] = [[] for _ in texts]
+        for index, part in enumerate(translated_parts):
+            grouped[owners[index]].append(part)
+
+        results: list[str] = []
+        for index, item in enumerate(protected):
+            joined = strip_prompt_echo(
+                "\n".join(part.strip() for part in grouped[index] if part.strip())
+            )
+            try:
+                results.append(restore_spans(joined, item))
+            except PlaceholderError:
+                results.append(self._recover_placeholders(texts[index], target))
+        return results
+
+    def _translate_parts(self, parts: list[str], target: Language) -> list[str]:
+        if not parts:
+            return []
+        batch = getattr(self.translator, "translate_batch", None)
+        if not callable(batch):
+            return [self._translate(part, target) for part in parts]
+        results: list[str] = []
+        # A long block is split into several parts, so the number of parts can
+        # exceed the batch size; keep each model call within that bound.
+        for start in range(0, len(parts), self.batch_size):
+            window = parts[start : start + self.batch_size]
+            try:
+                results.extend(batch(window, target))
+            except Exception:  # noqa: BLE001 - a failed batch must not lose the block
+                results.extend(self._translate(part, target) for part in window)
+        return results
+
+    def _recover_placeholders(self, text: str, target: Language) -> str:
+        """Retry a block whose placeholders came back broken.
+
+        Greedy decoding is deterministic, so re-running the identical prompt
+        returns the identical broken output. The retry only has a chance if the
+        instruction changes, which is what ``strict`` does.
+        """
+        protected = protect_spans(text)
+        if self._supports_strict:
+            try:
+                translated = [
+                    self._translate(part, target, strict=True).strip()
+                    for part in _split_text(protected.text, self.max_chars)
+                ]
+                joined = strip_prompt_echo(
+                    "\n".join(part for part in translated if part)
+                )
+                return restore_spans(joined, protected)
+            except PlaceholderError:
+                pass
+        translated = self._translate_segments(protected, target)
         return restore_spans(translated, protected)
 
     def _translate_segments(
