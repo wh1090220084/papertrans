@@ -94,6 +94,9 @@ export function PaperList({
                 <span className="meta-separator" />
                 <span>{formatDate(paper.created_at)}</span>
               </div>
+              {paper.overview_headline && (
+                <p className="paper-headline">{paper.overview_headline}</p>
+              )}
               {paper.error_message && <p className="paper-error">{paper.error_message}</p>}
             </div>
             <div className="paper-state">

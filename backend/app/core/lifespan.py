@@ -9,6 +9,9 @@ from app.services.worker import recover_active_jobs
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     recover_active_jobs(app.state.session_factory)
+    overview_service = getattr(app.state, "overview_service", None)
+    if overview_service is not None:
+        overview_service.recover()
     worker = app.state.worker
     if worker is None:
         yield

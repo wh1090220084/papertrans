@@ -31,6 +31,12 @@ def migrate_schema(engine: Engine) -> None:
             connection.execute(
                 text("ALTER TABLE translations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             )
+        if "auto_overview" not in columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE translations ADD COLUMN auto_overview BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
 
 
 def get_session(request: Request) -> Iterator[Session]:

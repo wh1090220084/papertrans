@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from threading import Event, Thread
 from time import sleep
@@ -8,6 +9,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Translation, utc_now
 from app.services.queue import ACTIVE_STATUSES, QUEUED, active_translation
+
+logger = logging.getLogger(__name__)
 
 
 class RunnablePipeline(Protocol):
@@ -30,10 +33,12 @@ class TranslationWorker:
         session_factory: sessionmaker[Session],
         pipeline: RunnablePipeline,
         stop_event: Event | None = None,
+        on_completed: Callable[[str], None] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.pipeline = pipeline
         self.stop_event = stop_event or Event()
+        self.on_completed = on_completed
 
     def _claim(self) -> str | None:
         with self.session_factory() as session:
@@ -98,6 +103,13 @@ class TranslationWorker:
             translation.error_message = None
             translation.completed_at = utc_now()
             session.commit()
+        # A follow-up job (the reading guide) must never be able to fail a
+        # translation that already finished.
+        if self.on_completed is not None:
+            try:
+                self.on_completed(translation_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("post-completion hook failed for %s", translation_id)
 
     def _fail(self, translation_id: str, error: Exception) -> None:
         with self.session_factory() as session:

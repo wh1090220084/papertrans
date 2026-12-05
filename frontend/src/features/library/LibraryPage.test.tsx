@@ -12,6 +12,7 @@ vi.mock("../../api/client", () => ({
   deleteTranslation: vi.fn(),
   deleteNode: vi.fn(),
   createNode: vi.fn(),
+  getOverviewConfig: vi.fn(),
   listLanguages: vi.fn(),
   listNodes: vi.fn(),
   listTranslations: vi.fn(),
@@ -52,6 +53,19 @@ function renderLibrary() {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(api.getOverviewConfig).mockResolvedValue({
+    enabled: false,
+    backend: "off",
+    provider_label: "",
+    model: "",
+    missing: [],
+    api_base: "",
+    api_key_set: false,
+    api_key_hint: "",
+    reasoning_effort: "low",
+    source: "env",
+  });
   vi.mocked(api.listLanguages).mockResolvedValue([
     { code: "vi", en_name: "Vietnamese", zh_name: "越南语" },
     { code: "ja", en_name: "Japanese", zh_name: "日语" },
@@ -88,8 +102,48 @@ test("searches languages and creates a URL translation", async () => {
   });
 });
 
-test("drops a paper onto a custom node", async () => {
+test("keeps the overview pill disabled until a model API is configured", async () => {
   renderLibrary();
+
+  const pill = await screen.findByRole("switch", { name: /同时生成总结/ });
+  await waitFor(() => expect(pill).toBeDisabled());
+  expect(pill).toHaveAttribute("aria-checked", "false");
+});
+
+test("sends the overview flag when the pill is switched on", async () => {
+  vi.mocked(api.getOverviewConfig).mockResolvedValue({
+    enabled: true,
+    backend: "api",
+    provider_label: "api.example.com",
+    model: "guide-model",
+    missing: [],
+    api_base: "https://api.example.com",
+    api_key_set: true,
+    api_key_hint: "…1234",
+    reasoning_effort: "low",
+    source: "ui",
+  });
+  const user = userEvent.setup();
+  renderLibrary();
+
+  const pill = await screen.findByRole("switch", { name: /同时生成总结/ });
+  await waitFor(() => expect(pill).toBeEnabled());
+  await user.click(pill);
+  expect(pill).toHaveAttribute("aria-checked", "true");
+  await user.type(screen.getByLabelText("论文链接"), "https://example.org/paper.pdf");
+  await user.click(screen.getByLabelText("语言"));
+  await user.type(screen.getByLabelText("语言"), "越南");
+  await user.click(await screen.findByRole("option", { name: /越南语/ }));
+  await user.click(screen.getByRole("button", { name: "开始翻译" }));
+
+  await waitFor(() => {
+    expect(vi.mocked(api.createTranslation).mock.calls[0][0]).toEqual(
+      expect.objectContaining({ generate_overview: true }),
+    );
+  });
+});
+
+test("drops a paper onto a custom node", async () => {  renderLibrary();
 
   const paperTitle = await screen.findByText("A Useful Paper");
   const row = paperTitle.closest("[draggable='true']");

@@ -5,6 +5,7 @@ import { useParams } from "react-router-dom";
 
 import { getTranslatedMarkdown, getTranslation, retryTranslation } from "../api/client";
 import { MarkdownReader } from "../features/reader/MarkdownReader";
+import { OverviewReader } from "../features/reader/OverviewReader";
 import { PdfReader } from "../features/reader/PdfReader";
 import { ReaderToolbar, type ReaderMode } from "../features/reader/ReaderToolbar";
 import { StatusBadge } from "../components/StatusBadge";
@@ -17,6 +18,7 @@ export function PaperPage() {
   const { id } = useParams();
   const queryClient = useQueryClient();
   const [mode, setMode] = useState<ReaderMode>("split");
+  const [pdfPage, setPdfPage] = useState<number | null>(null);
   const paperQuery = useQuery({
     queryKey: ["translation", id],
     queryFn: () => getTranslation(id!),
@@ -56,8 +58,9 @@ export function PaperPage() {
   }
 
   const paper = paperQuery.data;
-  const showSource = mode !== "translated" && paper.status === "completed";
-  const showTranslated = mode !== "source" && paper.status === "completed";
+  const showOverview = mode === "overview" && paper.status === "completed";
+  const showSource = mode !== "translated" && mode !== "overview" && paper.status === "completed";
+  const showTranslated = mode !== "source" && mode !== "overview" && paper.status === "completed";
 
   return (
     <section className="reader-page">
@@ -86,7 +89,16 @@ export function PaperPage() {
       )}
       {paper.status === "completed" && (
         <div className={`reader-panes mode-${mode}`}>
-          {showSource && <PdfReader paperId={paper.id} />}
+          {showOverview && (
+            <OverviewReader
+              paperId={paper.id}
+              onOpenPage={(page) => {
+                setPdfPage(page);
+                setMode("split");
+              }}
+            />
+          )}
+          {showSource && <PdfReader paperId={paper.id} page={pdfPage} />}
           {showTranslated &&
             (markdownQuery.data ? (
               <MarkdownReader markdown={markdownQuery.data} paperId={paper.id} />

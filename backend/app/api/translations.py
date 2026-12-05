@@ -20,6 +20,7 @@ from app.schemas.translation import (
     TranslationQueue,
     TranslationRead,
 )
+from app.services.overview import overview_summaries
 from app.services.queue import (
     QUEUED,
     active_translation,
@@ -54,6 +55,7 @@ def _new_translation(
     source_kind: str,
     source_value: str,
     target_language_code: str,
+    auto_overview: bool = False,
 ) -> Translation:
     language = _language_or_error(target_language_code)
     return Translation(
@@ -65,12 +67,25 @@ def _new_translation(
         target_language_name_en=language.en_name,
         status="queued",
         progress=0,
+        auto_overview=auto_overview,
     )
 
 
-def _read(translation: Translation, position: int | None = None) -> TranslationRead:
+def _flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _read(
+    translation: Translation,
+    position: int | None = None,
+    overview: tuple[str | None, str] | None = None,
+) -> TranslationRead:
     model = TranslationRead.model_validate(translation, from_attributes=True)
     model.queue_position = position
+    if overview is not None:
+        model.overview_headline, model.overview_status = overview
     return model
 
 
@@ -78,13 +93,14 @@ def _read_queued(
     session: Session,
     translation: Translation,
     positions: dict[str, int] | None = None,
+    overview: tuple[str | None, str] | None = None,
 ) -> TranslationRead:
     if translation.status != QUEUED:
-        return _read(translation)
+        return _read(translation, overview=overview)
     place = positions.get(translation.id) if positions is not None else None
     if place is None:
         place = queue_position(session, translation.id)
-    return _read(translation, place)
+    return _read(translation, place, overview)
 
 
 def _completed_translation_or_error(
@@ -122,6 +138,7 @@ async def _create_from_request(request: Request, session: Session) -> Translatio
             source_kind="upload",
             source_value=filename,
             target_language_code=language_code,
+            auto_overview=_flag(form.get("generate_overview")),
         )
         session.add(translation)
         session.flush()
@@ -151,6 +168,7 @@ async def _create_from_request(request: Request, session: Session) -> Translatio
         source_kind=payload.source_kind,
         source_value=payload.source_value,
         target_language_code=payload.target_language_code,
+        auto_overview=payload.generate_overview,
     )
     session.add(translation)
     return translation
@@ -195,11 +213,13 @@ def list_translations(
     if search and search.strip():
         statement = statement.where(Translation.title.ilike(f"%{search.strip()}%"))
     positions = queue_positions(session)
+    translations = list(
+        session.scalars(statement.order_by(Translation.created_at.desc()))
+    )
+    summaries = overview_summaries(session, [translation.id for translation in translations])
     return [
-        _read_queued(session, translation, positions)
-        for translation in session.scalars(
-            statement.order_by(Translation.created_at.desc())
-        )
+        _read_queued(session, translation, positions, summaries.get(translation.id))
+        for translation in translations
     ]
 
 
@@ -211,7 +231,8 @@ def get_translation(
     translation = session.get(Translation, translation_id)
     if translation is None:
         raise _error(404, "translation_not_found", "论文记录不存在")
-    return _read_queued(session, translation)
+    summaries = overview_summaries(session, [translation_id])
+    return _read_queued(session, translation, overview=summaries.get(translation_id))
 
 
 @router.patch("/{translation_id}", response_model=TranslationRead)
@@ -375,6 +396,9 @@ def export_translation(
     archive_buffer = BytesIO()
     with ZipFile(archive_buffer, mode="w", compression=ZIP_DEFLATED) as archive:
         archive.write(markdown_path, "translated.md")
+        overview_path = paper_dir / "overview.md"
+        if overview_path.is_file():
+            archive.write(overview_path, "overview.md")
         assets_dir = paper_dir / "assets"
         if assets_dir.is_dir():
             for asset_path in assets_dir.rglob("*"):

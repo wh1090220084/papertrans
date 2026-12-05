@@ -1,4 +1,4 @@
-import { BookOpenText, LibraryBig } from "lucide-react";
+import { BookOpenText, LibraryBig, SlidersHorizontal } from "lucide-react";
 import type { PropsWithChildren } from "react";
 import { Link } from "react-router-dom";
 
@@ -23,6 +23,10 @@ export function AppShell({ children }: PropsWithChildren) {
         </nav>
       </header>
       <main className="app-main">{children}</main>
+      <Link className="corner-settings" to="/settings/model-api" aria-label="模型接口配置">
+        <SlidersHorizontal size={16} />
+        <span>模型接口</span>
+      </Link>
     </div>
   );
 }

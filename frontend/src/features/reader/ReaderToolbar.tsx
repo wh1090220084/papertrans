@@ -5,7 +5,7 @@ import type { Translation } from "../../api/types";
 import { translationExportUrl } from "../../api/client";
 import { StatusBadge } from "../../components/StatusBadge";
 
-export type ReaderMode = "split" | "source" | "translated";
+export type ReaderMode = "overview" | "split" | "source" | "translated";
 
 interface ReaderToolbarProps {
   paper: Translation;
@@ -16,6 +16,7 @@ interface ReaderToolbarProps {
 }
 
 const MODES: Array<{ value: ReaderMode; label: string }> = [
+  { value: "overview", label: "总结" },
   { value: "split", label: "并排" },
   { value: "source", label: "原文" },
   { value: "translated", label: "译文" },

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -45,6 +45,7 @@ class Translation(Base):
     status: Mapped[str] = mapped_column(String(30), default="queued", index=True)
     progress: Mapped[int] = mapped_column(Integer, default=0)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    auto_overview: Mapped[bool] = mapped_column(Boolean, default=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -81,3 +82,99 @@ class TranslationBlock(Base):
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     translation: Mapped[Translation] = relationship(back_populates="blocks")
+
+
+class AppSetting(Base):
+    """Runtime-editable settings saved from the UI.
+
+    Environment variables stay as defaults; a non-empty row here overrides one field.
+    Clear a row and the environment value applies again.
+    """
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class PaperOverview(Base):
+    """A reading guide for one translated paper.
+
+    Deliberately separate from ``Translation``: a failed guide must never touch the
+    translation's status, and a translation is readable long before a guide exists.
+    """
+
+    __tablename__ = "paper_overviews"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    translation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("translations.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    backend: Mapped[str] = mapped_column(String(20), default="api")
+    model: Mapped[str] = mapped_column(String(120), default="")
+    prompt_version: Mapped[int] = mapped_column(Integer, default=1)
+    source_hash: Mapped[str] = mapped_column(String(64), default="")
+    output_language_code: Mapped[str] = mapped_column(String(20), default="")
+    headline: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    authors: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    venue: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    narrative_md: Mapped[str | None] = mapped_column(Text, nullable=True)
+    spoken_short: Mapped[str | None] = mapped_column(Text, nullable=True)
+    spoken_long: Mapped[str | None] = mapped_column(Text, nullable=True)
+    degraded: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    sections: Mapped[list["OverviewSection"]] = relationship(
+        back_populates="overview",
+        cascade="all, delete-orphan",
+        order_by="OverviewSection.order_index",
+    )
+
+
+class OverviewSection(Base):
+    """One durable unit of guide generation, mirroring ``TranslationBlock``."""
+
+    __tablename__ = "overview_sections"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    overview_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("paper_overviews.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    heading: Mapped[str] = mapped_column(String(500), nullable=False)
+    role: Mapped[str] = mapped_column(String(30), default="unknown")
+    page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_hash: Mapped[str] = mapped_column(String(64), default="")
+    target_chars: Mapped[int] = mapped_column(Integer, default=0)
+    content_md: Mapped[str | None] = mapped_column(Text, nullable=True)
+    quote: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    overview: Mapped[PaperOverview] = relationship(back_populates="sections")

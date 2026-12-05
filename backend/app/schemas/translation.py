@@ -9,6 +9,7 @@ class TranslationCreate(BaseModel):
     source_kind: Literal["url", "local_path"]
     source_value: str = Field(min_length=1, max_length=4096)
     target_language_code: str = Field(min_length=1, max_length=20)
+    generate_overview: bool = False
 
     @field_validator("source_value")
     @classmethod
@@ -44,6 +45,8 @@ class TranslationRead(BaseModel):
     updated_at: datetime
     completed_at: datetime | None
     queue_position: int | None = None
+    overview_headline: str | None = None
+    overview_status: str | None = None
 
 
 class TranslationQueue(BaseModel):

@@ -2,6 +2,11 @@ import type {
   CreateTranslationInput,
   Language,
   LibraryNode,
+  ModelApiConfigInput,
+  ModelApiTestResult,
+  Overview,
+  OverviewConfig,
+  OverviewPlan,
   Translation,
   TranslationFilters,
 } from "./types";
@@ -86,6 +91,7 @@ export function createTranslation(input: CreateTranslationInput): Promise<Transl
     const body = new FormData();
     body.set("target_language_code", input.target_language_code);
     body.set("file", input.file);
+    if (input.generate_overview) body.set("generate_overview", "true");
     return request<Translation>("/api/translations", {
       method: "POST",
       body,
@@ -145,4 +151,65 @@ export async function getTranslatedMarkdown(id: string): Promise<string> {
 
 export function translationExportUrl(id: string): string {
   return `/api/translations/${id}/export`;
+}
+
+export function getOverviewConfig(): Promise<OverviewConfig> {
+  return request<OverviewConfig>("/api/overview/config");
+}
+
+export function updateOverviewConfig(input: ModelApiConfigInput): Promise<OverviewConfig> {
+  return request<OverviewConfig>("/api/overview/config", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function testOverviewConfig(input: {
+  api_base: string;
+  api_key: string;
+  model: string;
+}): Promise<ModelApiTestResult> {
+  return request<ModelApiTestResult>("/api/overview/config/test", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function listProviderModels(apiBase?: string): Promise<string[]> {
+  const suffix = apiBase ? `?api_base=${encodeURIComponent(apiBase)}` : "";
+  const payload = await request<{ models: string[] }>(
+    `/api/overview/config/models${suffix}`,
+  );
+  return payload.models;
+}
+
+export function getOverview(id: string): Promise<Overview> {
+  return request<Overview>(`/api/translations/${id}/overview`);
+}
+
+export function getOverviewPlan(id: string): Promise<OverviewPlan> {
+  return request<OverviewPlan>(`/api/translations/${id}/overview/plan`);
+}
+
+export function createOverview(id: string, force = false): Promise<OverviewPlan> {
+  return request<OverviewPlan>(`/api/translations/${id}/overview`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ force }),
+  });
+}
+
+export function regenerateOverviewSection(
+  id: string,
+  orderIndex: number,
+): Promise<OverviewPlan> {
+  return request<OverviewPlan>(`/api/translations/${id}/overview/sections/${orderIndex}`, {
+    method: "POST",
+  });
+}
+
+export function overviewMarkdownUrl(id: string): string {
+  return `/api/translations/${id}/overview.md`;
 }

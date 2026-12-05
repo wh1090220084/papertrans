@@ -8,6 +8,12 @@ const PaperPage = lazy(() =>
   import("./pages/PaperPage").then((module) => ({ default: module.PaperPage })),
 );
 
+const ModelApiSettingsPage = lazy(() =>
+  import("./pages/ModelApiSettingsPage").then((module) => ({
+    default: module.ModelApiSettingsPage,
+  })),
+);
+
 export function App() {
   return (
     <AppShell>
@@ -18,6 +24,14 @@ export function App() {
           element={
             <Suspense fallback={<div className="route-loading">正在打开论文</div>}>
               <PaperPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="/settings/model-api"
+          element={
+            <Suspense fallback={<div className="route-loading">正在打开设置</div>}>
+              <ModelApiSettingsPage />
             </Suspense>
           }
         />
