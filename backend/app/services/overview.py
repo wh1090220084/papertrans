@@ -8,10 +8,10 @@ unit, so a retry regenerates only what is missing.
 import hashlib
 import logging
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 
 from sqlalchemy import select
@@ -361,26 +361,56 @@ class OverviewService:
             missing: dict[int, list[str]] = {}
             if pending:
                 failures: list[str] = []
+                fatal: Exception | None = None
+                abort = Event()
+                pending_sections = [
+                    section for section in outline.sections if section.order_index in pending
+                ]
                 with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                    futures = {
-                        pool.submit(
-                            self._generate_section,
-                            overview_id,
-                            section,
-                            title,
-                            model,
-                            missing,
-                        ): section
-                        for section in outline.sections
-                        if section.order_index in pending
-                    }
-                    for future, section in futures.items():
-                        try:
-                            future.result()
-                        except OverviewModelError as exc:
-                            failures.append(f"第 {section.order_index + 1} 节：{exc}")
-                        except Exception as exc:  # noqa: BLE001
-                            failures.append(f"第 {section.order_index + 1} 节：{exc}")
+                    # Sliding window instead of submitting everything at once: the
+                    # pool would dispatch every queued section before the first
+                    # failure could be seen, which is exactly the money we are
+                    # trying to save when a key is rejected.
+                    queue = list(pending_sections)
+                    running: dict[Future, OutlineSection] = {}
+
+                    def submit_next() -> None:
+                        while queue and len(running) < self.max_workers and not abort.is_set():
+                            section = queue.pop(0)
+                            running[
+                                pool.submit(
+                                    self._generate_section,
+                                    overview_id,
+                                    section,
+                                    title,
+                                    model,
+                                    missing,
+                                    abort,
+                                )
+                            ] = section
+
+                    submit_next()
+                    while running and fatal is None:
+                        done, _pending = wait(running, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            section = running.pop(future)
+                            try:
+                                future.result()
+                            except OverviewModelError as exc:
+                                failures.append(f"第 {section.order_index + 1} 节：{exc}")
+                                # A rejected key or a wrong model name fails every
+                                # remaining section identically. Stopping here saves
+                                # the rest of the calls instead of paying for 7 more
+                                # 401s.
+                                if not exc.retryable:
+                                    abort.set()
+                                    fatal = exc
+                                    break
+                            except Exception as exc:  # noqa: BLE001
+                                failures.append(f"第 {section.order_index + 1} 节：{exc}")
+                        submit_next()
+                if fatal is not None:
+                    raise OverviewModelError(f"接口不可用，已停止后续章节：{fatal}")
                 if failures and len(failures) == len(pending):
                     raise OverviewModelError("所有章节都生成失败：" + "；".join(failures[:3]))
 
@@ -400,7 +430,12 @@ class OverviewService:
         title: str,
         model: TextModel,
         missing: dict[int, list[str]],
+        abort: Event | None = None,
     ) -> None:
+        if abort is not None and abort.is_set():
+            # Another section already proved the endpoint is unusable (bad key,
+            # unknown model). Spend nothing on this one.
+            return
         glossary = self._terms_for(section.text)
         prompt = build_section_prompt(
             section,

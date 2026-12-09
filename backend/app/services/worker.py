@@ -1,7 +1,8 @@
 import logging
+import os
 from collections.abc import Callable
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 from typing import Protocol
 
 from sqlalchemy import select, update
@@ -27,6 +28,25 @@ def recover_active_jobs(session_factory: sessionmaker[Session]) -> None:
         session.commit()
 
 
+def _retryable(exc: BaseException) -> bool:
+    """Whether running the paper again could plausibly succeed.
+
+    Unknown exceptions default to retryable so a transient CUDA or network hiccup
+    still gets its second chance; the errors that cannot fix themselves opt out by
+    setting ``retryable = False``.
+    """
+    return bool(getattr(exc, "retryable", True))
+
+
+def _stall_timeout_from_env() -> float:
+    """Minutes without progress before the worker gives up on a wedged call."""
+    raw = os.environ.get("PAPERTRANS_STALL_TIMEOUT_MINUTES", "20")
+    try:
+        return float(raw)
+    except ValueError:
+        return 20.0
+
+
 class TranslationWorker:
     def __init__(
         self,
@@ -34,11 +54,48 @@ class TranslationWorker:
         pipeline: RunnablePipeline,
         stop_event: Event | None = None,
         on_completed: Callable[[str], None] | None = None,
+        stall_timeout_minutes: float | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.pipeline = pipeline
         self.stop_event = stop_event or Event()
         self.on_completed = on_completed
+        if stall_timeout_minutes is None:
+            stall_timeout_minutes = _stall_timeout_from_env()
+        self.stall_timeout = max(0.0, stall_timeout_minutes) * 60
+        self._active_id: str | None = None
+        self._last_activity = monotonic()
+
+    def _touch(self) -> None:
+        self._last_activity = monotonic()
+
+    def stalled_for(self) -> float | None:
+        """Seconds without progress on the active job, or None when healthy."""
+        if self.stall_timeout <= 0 or self._active_id is None:
+            return None
+        idle = monotonic() - self._last_activity
+        return idle if idle >= self.stall_timeout else None
+
+    def _watch_stall(self) -> None:
+        """Exit the process when a model call has wedged.
+
+        A hung CUDA kernel cannot be interrupted from Python, and every thread
+        waiting on it stays wedged too. Killing the process is the only recovery;
+        the caches on disk mean the restart resumes instead of repeating work.
+        """
+        if self.stall_timeout <= 0:
+            return
+        while not self.stop_event.wait(30):
+            idle = self.stalled_for()
+            if idle is None:
+                continue
+            logger.critical(
+                "no progress for %.0f min on %s — the model call is wedged and cannot be "
+                "interrupted; exiting so the supervisor restarts with the cached work",
+                idle / 60,
+                self._active_id,
+            )
+            os._exit(1)
 
     def _claim(self) -> str | None:
         with self.session_factory() as session:
@@ -86,10 +143,17 @@ class TranslationWorker:
     def _set_stage(self, translation_id: str, status: str, progress: int) -> None:
         if status not in ACTIVE_STATUSES:
             raise ValueError(f"Unknown pipeline stage: {status}")
+        self._touch()
         with self.session_factory() as session:
             translation = session.get(Translation, translation_id)
             if translation is None:
                 raise RuntimeError(f"Translation disappeared while processing: {translation_id}")
+            # OCR progress is reported from parallel recognition workers, so a
+            # late callback can arrive after the next stage already reported a
+            # higher value. Ignoring it keeps the bar from jumping backwards and
+            # from flipping the visible stage back to "ocr".
+            if progress < (translation.progress or 0):
+                return
             translation.status = status
             translation.progress = max(0, min(99, progress))
             translation.error_message = None
@@ -133,25 +197,46 @@ class TranslationWorker:
             return False
 
         retry_available = True
-        while True:
-            try:
-                self.pipeline.run(
-                    translation_id,
-                    lambda status, progress: self._set_stage(
+        self._active_id = translation_id
+        self._touch()
+        try:
+            while True:
+                try:
+                    self.pipeline.run(
                         translation_id,
-                        status,
-                        progress,
-                    ),
-                )
-                self._complete(translation_id)
-                return True
-            except Exception as exc:
-                if retry_available:
-                    retry_available = False
-                    self._prepare_retry(translation_id)
-                    continue
-                self._fail(translation_id, exc)
-                return True
+                        lambda status, progress: self._set_stage(
+                            translation_id,
+                            status,
+                            progress,
+                        ),
+                    )
+                    self._complete(translation_id)
+                    return True
+                except Exception as exc:
+                    if retry_available and _retryable(exc):
+                        retry_available = False
+                        logger.warning(
+                            "translation %s failed, retrying once: %s",
+                            translation_id,
+                            exc,
+                        )
+                        self._prepare_retry(translation_id)
+                        continue
+                    if not _retryable(exc):
+                        logger.error(
+                            "translation %s failed permanently: %s",
+                            translation_id,
+                            exc,
+                        )
+                    self._fail(translation_id, exc)
+                    return True
+        finally:
+            # Release once per task, after the retry has been used or not needed.
+            # Releasing per attempt made every retry reload the 7B weights.
+            self._active_id = None
+            release = getattr(self.pipeline, "release", None)
+            if callable(release):
+                release()
 
     def run_forever(self) -> None:
         while not self.stop_event.is_set():
@@ -162,4 +247,10 @@ class TranslationWorker:
     def start(self) -> Thread:
         thread = Thread(target=self.run_forever, name="paper-translation-worker", daemon=True)
         thread.start()
+        if self.stall_timeout > 0:
+            Thread(
+                target=self._watch_stall,
+                name="paper-translation-watchdog",
+                daemon=True,
+            ).start()
         return thread

@@ -15,7 +15,9 @@ LayoutKind = Literal[
 
 
 class LocalModelError(RuntimeError):
-    pass
+    """A model directory is missing or unreadable — repeating the run cannot help."""
+
+    retryable = False
 
 
 @dataclass(frozen=True)

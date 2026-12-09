@@ -232,7 +232,47 @@ data/papers/<translation-id>/
   translated.md
   overview.md          ← 生成过总结才有
   overview.json
+  pipeline.log         ← 这个任务的处理记录
 ```
+
+### 每个任务的日志
+
+每个任务在自己目录下留一份 `pipeline.log`，按阶段记录开始/结束、耗时和显存，最后附一段汇总：
+
+```text
+09:29:38 # PaperTrans task log
+09:29:38 task b5f764a4-8d14-415a-8308-9bae1cc23652
+09:29:38 stage=rendering start vram alloc=0.0G reserved=0.0G free=22.8G
+09:29:38 stage=rendering done 4.2s vram alloc=0.0G reserved=0.0G free=22.8G
+09:29:38 pages=71
+09:29:43 stage=layout start vram alloc=0.0G reserved=0.0G free=22.8G
+09:30:10 stage=layout done 26.7s vram alloc=0.0G reserved=0.0G free=22.8G
+09:30:10 regions=402
+09:30:10 stage=ocr start vram alloc=0.0G reserved=0.0G free=22.8G
+09:31:02 ocr 10/71 pages vram alloc=1.9G reserved=2.1G free=20.6G
+...
+09:52:11 stage=ocr done 21m01s vram alloc=0.0G reserved=0.0G free=22.8G
+09:52:11 stage=translating start vram alloc=0.0G reserved=0.0G free=22.8G
+09:52:20 batch 1: 4 blocks 8.9s vram alloc=16.4G reserved=16.9G free=5.9G
+...
+10:11:33 stage=translating done 19m22s vram alloc=16.4G reserved=16.9G free=5.9G
+10:11:33 stage=assembling start ...
+10:11:35 markdown=182340 chars
+
+# summary
+total 41m57s
+  rendering         4.2s  peak_alloc=0.0G  min_free=22.8G
+  layout           26.7s  peak_alloc=0.0G  min_free=22.8G
+  ocr             21m01s  peak_alloc=2.1G  min_free=20.6G
+  translating     19m22s  peak_alloc=16.9G  min_free=5.9G
+  assembling        2.1s  peak_alloc=16.4G  min_free=5.9G
+```
+
+它和 `logs/api.log` 的分工：`api.log` 是全局流水（哪个任务在跑、报了什么错），
+`pipeline.log` 是单篇档案（这篇花了多久、哪个阶段吃显存、死在哪一行）。任务失败时
+traceback 会完整写进这个文件，所以排查「这篇为什么失败」不需要再翻终端输出。
+
+日志跟着论文目录走，删除任务时一并清理。
 
 再次处理同一 PDF 时，平台会校验源 PDF、渲染结果、版面结果、OCR 版本和页面
 内容。匹配的阶段会被直接复用。
@@ -392,6 +432,15 @@ PAPERTRANS_DEV_RELOAD=0 ./scripts/dev.sh    # 关掉后端热重载
 python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
+无论用哪种方式启动，后端日志都会写到 `logs/api.log`（8 MB 轮转，保留 3 份），不需要自己重定向。
+启动前想覆盖默认值时，先设环境变量再起进程，例如：
+
+```powershell
+$env:PAPERTRANS_XIAOMI_OCR_BATCH_SIZE = "12"
+$env:PAPERTRANS_TRANSLATE_BATCH = "4"
+$env:PAPERTRANS_TRANSLATE_MAX_TOKENS = "2048"
+```
+
 终端二，启动前端：
 
 ```bash
@@ -438,6 +487,10 @@ npm --prefix frontend run dev
 - `assembling`：汇总 Markdown。
 - `completed`：处理完成。
 - `failed`：处理失败，可查看错误并重试。
+
+进度百分比按**整篇工作量**推进，不是当前阶段内部的进度：渲染 5–8%、版面 8–14%、OCR 14–60%、
+翻译 60–95%、收尾 95–99%。OCR 占的是实际耗时的大头，所以它的 70/71 页对应 58% 左右，
+而不是「才三分之一」。翻译阶段每完成一个块就更新一次，20 分钟不动才算异常。
 
 如果服务在处理过程中重启，活动任务会回到队列。
 
@@ -552,6 +605,20 @@ $env:PAPERTRANS_TRANSLATE_BATCH = "2"
 
 某一批失败（显存不足或某一行异常）时会自动退回逐块翻译，已经完成的块仍会照常落库。
 
+真正吃显存的不是批大小，而是**单批最多生成多少 token**。默认 2048：
+
+```powershell
+$env:PAPERTRANS_TRANSLATE_MAX_TOKENS = "2048"
+```
+
+KV 缓存随生成长度线性增长：一批 4 行、每行 4096 token 时大约要 7–8 GB，24 GB 的卡只剩 1 GB
+余量，驱动就开始把显存页换到内存，速度掉到原来的几分之一。一个 700 字符的段落译成中文
+大约 1000 token，2048 已经够用。
+
+另外，transformers 5.x 默认会在第一次前向时从 HuggingFace Hub 拉预编译 kernel，并联网校验
+发布者可信度。没有 token 或断网时这一步会失败，每个批次都要等一分钟再报错。平台默认把它关掉
+（`USE_HUB_KERNELS=NO`），走纯 PyTorch 实现。
+
 ### 模型常驻
 
 默认在每个任务结束后释放模型权重：任务完成（或失败）时，版面、OCR 和翻译模型的
@@ -590,6 +657,20 @@ $env:PAPERTRANS_OVERVIEW_MAX_CHARS = "120000"
 
 注意：密钥一旦在配置页保存，就会以明文写进 `data/papertrans.db`，这台机器上的其他程序读得到。
 不想落盘就只用环境变量，不要在页面上保存。
+
+### 卡死自动重启
+
+模型调用没有可中断的超时：一旦某个 CUDA kernel 挂住，整个进程都会跟着卡死，单并发队列也就永久停住。
+现在 worker 带一个看门狗：**20 分钟没有任何进度就判定为卡死**，写一条 CRITICAL 日志后退出进程，
+由外部（`scripts/dev.sh`、`--reload` 或你的终端）重新拉起，磁盘上的缓存让重启接着跑而不是重来。
+
+```powershell
+# 默认 20 分钟；设为 0 关闭看门狗
+$env:PAPERTRANS_STALL_TIMEOUT_MINUTES = "20"
+```
+
+想区分「慢」和「卡」不用等这么久：进度条现在按整篇工作量推进（OCR 占总量的 14–60%，翻译占 60–95%），
+并且每完成一块就更新一次，20 分钟不动就是真的不动了。
 
 ## 数据与缓存
 
@@ -657,7 +738,31 @@ CPU 模式会明显变慢。
 
 打开失败论文并点击重试。已经完成的页面、OCR 和翻译块会被复用。
 
-如果错误来自模型输出或输入文件，修复后再次重试即可。
+有一类错误**不会自动重试**：源文件下载失败、PDF 无法解析、模型目录缺失。这些再跑一遍结果
+不会变，所以队列会直接把它标成失败。先修源头（换链接、换文件、补齐模型目录）再点重试。
+
+模型输出异常、显存不足这类会先自动重试一次，失败后再交由你手动重试。
+
+### 翻译很慢，或者看起来不动了
+
+先看进度条有没有在动。百分比现在每完成一个块就更新，20 分钟不动才可能是真的卡住。
+
+要确认真实情况，先看这篇自己的日志（`data/papers/<任务 id>/pipeline.log`），它按阶段记了耗时和显存：
+
+```powershell
+Get-Content data\papers\<任务 id>\pipeline.log -Tail 20
+```
+
+再看全局的 `logs/api.log`：
+
+关注三种行：
+
+- `translating <id>: 512/872 text blocks pending` — 数字在减小就说明在跑
+- `[vram] translate batch 24 (4 blocks) allocated=..G free=..G` — `free` 只剩 1 GB 左右时，
+  驱动开始把显存页换到内存，速度会掉到几分之一，把批大小或 `MAX_TOKENS` 调小
+- `loading / releasing translation weights` — 一个任务应该各出现一次。反复出现说明任务在重启
+
+如果 20 分钟完全没有进度，看门狗会判定为卡死并退出进程（见「卡死自动重启」），重启后从缓存接着跑。
 
 ### 页面中公式没有渲染
 

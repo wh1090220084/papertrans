@@ -8,10 +8,12 @@ from sqlalchemy import select
 from app.catalog.languages import get_language
 from app.models import Translation, TranslationBlock
 from app.pipeline.contracts import Block
+from app.pipeline.ingestion import IngestionError
 from app.pipeline.models import LayoutRegion, RenderedPage
 from app.pipeline.ocr import XiaomiOcrEngine
 from app.pipeline.runner import PaperTranslationPipeline
 from app.pipeline.translator import FakeTranslator, TranslationEngine
+from app.services.worker import TranslationWorker
 
 
 def test_pipeline_writes_translated_markdown_and_preserves_image_regions(client, tmp_path: Path):
@@ -88,6 +90,18 @@ def test_pipeline_writes_translated_markdown_and_preserves_image_regions(client,
     assert (paper_dir / "assets" / "page-0001-figure-0001.png").is_file()
     assert not (paper_dir / "assets" / "stale-figure.png").exists()
     assert any(status == "translating" for status, _progress in stages)
+
+    # Every run leaves a per-task log next to its artifacts.
+    task_log = (paper_dir / "pipeline.log").read_text(encoding="utf-8")
+    assert "stage=rendering done" in task_log
+    assert "stage=translating start" in task_log
+    assert "# summary" in task_log
+
+    # Every run leaves a per-task log next to its artifacts.
+    task_log = (paper_dir / "pipeline.log").read_text(encoding="utf-8")
+    assert "stage=rendering done" in task_log
+    assert "stage=translating start" in task_log
+    assert "# summary" in task_log
     assert [progress for _status, progress in stages] == sorted(
         progress for _status, progress in stages
     )
@@ -1617,12 +1631,17 @@ def _make_release_fixture(client, tmp_path: Path, *, ocr_raises: bool):
     return pipeline, translation_id, released
 
 
-def test_pipeline_releases_models_after_successful_run(client, tmp_path: Path):
+def test_pipeline_releases_models_on_request(client, tmp_path: Path):
     pipeline, translation_id, released = _make_release_fixture(
         client, tmp_path, ocr_raises=False
     )
 
     pipeline.run(translation_id)
+    # ``run`` no longer releases: the worker retries a failed run and a release
+    # here meant paying for a fresh 7B load on every retry.
+    assert released["translator"] == 0
+
+    pipeline.release()
 
     # The translator holds the 7B weights, so it has to be released as well.
     assert released["translator"] == 1
@@ -1638,10 +1657,60 @@ def test_pipeline_releases_models_when_run_raises(client, tmp_path: Path):
     with pytest.raises(RuntimeError, match="OCR model failed"):
         pipeline.run(translation_id)
 
-    # A crashed run must not leave the weights resident.
+    # A crashed run must not leave the weights resident once the caller is done.
+    pipeline.release()
+
     assert released["translator"] == 1
     assert released["layout"] >= 1
     assert released["ocr"] >= 1
+
+
+def test_worker_does_not_retry_errors_that_cannot_heal(client, tmp_path: Path):
+    pipeline, translation_id, _released = _make_release_fixture(
+        client, tmp_path, ocr_raises=False
+    )
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        row = session.get(Translation, translation_id)
+        row.status = "queued"
+        session.commit()
+
+    calls: list[int] = []
+
+    def failing_run(*_args, **_kwargs):
+        calls.append(1)
+        raise IngestionError("https://example.com/paper.pdf returned 404")
+
+    pipeline.run = failing_run
+    worker = TranslationWorker(session_factory, pipeline)
+    worker.process_once()
+
+    assert len(calls) == 1
+    with session_factory() as session:
+        row = session.get(Translation, translation_id)
+    assert row.status == "failed"
+    assert "404" in (row.error_message or "")
+
+
+def test_worker_releases_once_per_task_not_per_retry(client, tmp_path: Path):
+    """A retry must reuse the loaded weights instead of reloading them."""
+    pipeline, translation_id, released = _make_release_fixture(
+        client, tmp_path, ocr_raises=True
+    )
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        row = session.get(Translation, translation_id)
+        row.status = "queued"
+        session.commit()
+
+    worker = TranslationWorker(session_factory, pipeline)
+    worker.process_once()
+
+    with session_factory() as session:
+        status = session.get(Translation, translation_id).status
+    # Two attempts (the worker retries once) but a single release at the end.
+    assert status == "failed"
+    assert released["translator"] == 1
 
 
 def test_pipeline_can_keep_models_loaded(client, tmp_path: Path, monkeypatch):
@@ -1651,6 +1720,7 @@ def test_pipeline_can_keep_models_loaded(client, tmp_path: Path, monkeypatch):
     )
 
     pipeline.run(translation_id)
+    pipeline.release()
 
     assert released["translator"] == 0
     assert released["ocr"] >= 1

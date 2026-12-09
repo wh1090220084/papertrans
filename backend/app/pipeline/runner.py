@@ -1,8 +1,11 @@
 import gc
+import logging
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -37,6 +40,55 @@ from app.pipeline.models import LayoutRegion, RenderedPage
 from app.pipeline.ocr import OcrTask, XiaomiOcrEngine
 from app.pipeline.pdf import PdfRenderer
 from app.pipeline.pp_structure import PPStructureV3Analyzer
+from app.pipeline.tasklog import TaskLog, format_seconds, format_vram, vram_snapshot
+
+logger = logging.getLogger(__name__)
+
+# Progress is a share of the whole job, not a percentage inside the current stage.
+# OCR used to report "23 + 10%", so 69 of 71 pages done looked like 33% overall and
+# the run appeared stuck. These bounds follow measured stage durations: OCR is the
+# bulk of the wall clock, translation is next, the rest is seconds.
+PROGRESS_DOWNLOAD = 5
+PROGRESS_RENDER = 8
+PROGRESS_LAYOUT_START = 8
+PROGRESS_LAYOUT_END = 14
+PROGRESS_OCR_START = 14
+PROGRESS_OCR_END = 60
+PROGRESS_TRANSLATE_START = 60
+PROGRESS_TRANSLATE_END = 95
+PROGRESS_ASSEMBLE = 95
+
+
+def _progress_between(start: int, end: int, done: int, total: int) -> int:
+    if total <= 0:
+        return start
+    return start + round((end - start) * min(1.0, done / total))
+
+
+def _looks_like_oom(exc: BaseException) -> bool:
+    """CUDA reports out-of-memory through several exception types and messages."""
+    text = str(exc).lower()
+    if any(marker in text for marker in ("out of memory", "cuda oom", "hip out of memory")):
+        return True
+    return "cublas" in text and "alloc" in text
+
+
+def _ordered(on_stage: Callable[[str, int], None]) -> Callable[[str, int], None]:
+    """Forward stage reports, but never a lower progress than already reported.
+
+    OCR reports progress from the threads that recognise pages, so a late callback
+    can land after the next stage has already reported a higher value. Passing that
+    through made the bar jump backwards and flipped the visible stage back to "ocr".
+    """
+    last = [-1]
+
+    def emit(status: str, progress: int) -> None:
+        if progress < last[0]:
+            return
+        last[0] = progress
+        on_stage(status, progress)
+
+    return emit
 from app.pipeline.protect import unwrap_text_only_latex
 from app.pipeline.translator import HyMtTranslator, TranslationEngine
 from app.schemas.language import Language
@@ -100,36 +152,79 @@ class PaperTranslationPipeline:
             )
         self.ocr_engine = ocr_engine
         self.translate_batch_size = _env_int("PAPERTRANS_TRANSLATE_BATCH", 8)
+        # The KV cache is the memory hog, not the weights: one row holding 4096
+        # generated tokens costs several GB across the layers. A 700-character
+        # block needs about 1000 tokens of Chinese, so 4096 was pure headroom
+        # that pushed a 24 GB card to 1 GB free and into driver paging.
+        translate_max_tokens = _env_int("PAPERTRANS_TRANSLATE_MAX_TOKENS", 2048)
         self.glossary = load_glossary(project_root=self.project_root)
         self.translator = translator or TranslationEngine(
-            HyMtTranslator(self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B"),
+            HyMtTranslator(
+                self.project_root / "Tencent-Hunyuan" / "Hy-MT3-7B",
+                max_new_tokens=translate_max_tokens,
+            ),
             batch_size=self.translate_batch_size,
             glossary=self.glossary,
         )
         self.keep_models_loaded = _env_flag("PAPERTRANS_KEEP_MODELS_LOADED")
+        self._task_log: TaskLog | None = None
+        self._ocr_regions = 0
 
     def run(
         self,
         translation_id: str,
         on_stage: StageCallback = _empty_stage,
     ) -> None:
-        """Process one paper and always hand the VRAM back when done.
+        """Process one paper.
 
-        The pipeline instance is created once per server process, so every model
-        it touches stays reachable through ``self`` until it is explicitly
-        dropped. Releasing in ``finally`` covers the failure path too: a crashed
-        run used to keep both the OCR and the translation weights resident.
+        Weights are *not* released here any more. The worker retries a failed run
+        once, and releasing inside ``run`` meant every retry paid for a fresh load
+        of the 7B model (8 s) and threw the previous one away. Release now happens
+        once per task, after the retries are exhausted — see ``release``.
         """
+        task_log = TaskLog(
+            self.data_dir / "papers" / translation_id / "pipeline.log",
+            task_id=translation_id,
+        )
+        self._task_log = task_log
         try:
             self._run(translation_id, on_stage)
+        except BaseException as exc:
+            task_log.failure(exc)
+            raise
         finally:
-            self._release_models()
+            task_log.close()
+            self._task_log = None
+
+    def _stage(self, name: str):
+        """Open a stage in the task log; a no-op when no log is attached."""
+        if self._task_log is None:
+            return nullcontext()
+        return self._task_log.stage(name)
+
+    def _note(self, message: str) -> None:
+        if self._task_log is not None:
+            self._task_log.note(message)
+
+    def _begin_stage(self, name: str) -> None:
+        if self._task_log is not None:
+            self._task_log.begin(name)
+
+    def _end_stage(self) -> None:
+        if self._task_log is not None:
+            self._task_log.end()
+
+    def release(self) -> None:
+        """Hand the VRAM back. Called once per task, not once per attempt."""
+        self._release_models()
+        self._vram_note("task end, models released")
 
     def _run(
         self,
         translation_id: str,
         on_stage: StageCallback = _empty_stage,
     ) -> None:
+        on_stage = _ordered(on_stage)
         with self.session_factory() as session:
             translation = session.get(Translation, translation_id)
             if translation is None:
@@ -137,18 +232,20 @@ class PaperTranslationPipeline:
             paper_dir = self.data_dir / "papers" / translation.id
             source_path = paper_dir / "source.pdf"
             if not source_path.is_file():
-                on_stage("downloading" if translation.source_kind == "url" else "rendering", 5)
+                on_stage("downloading" if translation.source_kind == "url" else "rendering", PROGRESS_DOWNLOAD)
                 ingestion = IngestionService()
                 try:
-                    ingested = ingestion.ingest(
-                        translation.source_kind,
-                        translation.source_value,
-                        paper_dir,
-                    )
+                    with self._stage("downloading"):
+                        ingested = ingestion.ingest(
+                            translation.source_kind,
+                            translation.source_value,
+                            paper_dir,
+                        )
                 except IngestionError:
                     raise
                 finally:
                     ingestion.close()
+                self._note(f"source={ingested.canonical_source}")
                 translation.source_pdf_path = "source.pdf"
                 translation.source_value = ingested.canonical_source
                 if translation.title == "待解析论文":
@@ -161,29 +258,48 @@ class PaperTranslationPipeline:
                 zh_name=translation.target_language_name_zh,
             )
 
-        on_stage("rendering", 10)
-        pages = self.renderer.render(source_path, paper_dir / "rendered")
-        equation_numbers = extract_equation_numbers(source_path, pages)
+        on_stage("rendering", PROGRESS_RENDER)
+        logger.info("rendering %s", translation_id)
+        with self._stage("rendering"):
+            pages = self.renderer.render(source_path, paper_dir / "rendered")
+            equation_numbers = extract_equation_numbers(source_path, pages)
+        self._note(f"pages={len(pages)}")
+        self._vram_note("after render")
 
-        on_stage("layout", 15)
-        detected, layout_cache_key = self._layout_or_detect(
-            source_path,
-            pages,
-            paper_dir / "analysis" / "layout.json",
-        )
-        on_stage("layout", 20)
-        records = self._recognize_pages(
-            translation_id,
-            pages,
-            detected,
-            paper_dir,
-            layout_cache_key,
-            equation_numbers,
-            language,
-            on_stage,
-        )
+        on_stage("layout", PROGRESS_LAYOUT_START)
+        logger.info("layout %s (%d pages)", translation_id, len(pages))
+        with self._stage("layout"):
+            detected, layout_cache_key = self._layout_or_detect(
+                source_path,
+                pages,
+                paper_dir / "analysis" / "layout.json",
+            )
+        self._note(f"regions={sum(len(items) for items in detected.values())}")
+        on_stage("layout", PROGRESS_LAYOUT_END)
+        self._vram_note("after layout")
+        logger.info("ocr %s", translation_id)
+        with self._stage("ocr") as ocr_stage:
+            records = self._recognize_pages(
+                translation_id,
+                pages,
+                detected,
+                paper_dir,
+                layout_cache_key,
+                equation_numbers,
+                language,
+                on_stage,
+            )
+        regions = getattr(self, "_ocr_regions", 0)
+        if ocr_stage.seconds > 0 and regions:
+            self._note(
+                f"ocr {regions} regions in {format_seconds(ocr_stage.seconds)}"
+                f" ({ocr_stage.seconds / regions:.2f}s per region)"
+            )
+        self._note(f"blocks={len(records)}")
         records = self._merge_source_continuations(records)
+        self._vram_note("after OCR")
         self._release_ocr_models()
+        self._vram_note("after OCR release")
 
         translated_records: list[tuple[TranslationBlock, Block]] = []
         text_records = [
@@ -198,28 +314,105 @@ class PaperTranslationPipeline:
         ]
         total_text = max(1, len(text_records))
         done_text = len(text_records) - len(pending)
-        for start in range(0, len(pending), self.translate_batch_size):
-            chunk = pending[start : start + self.translate_batch_size]
+        # Report the stage before the first batch runs. Loading the 7B weights and
+        # finishing one batch can take minutes, and without this line the UI kept
+        # showing the previous stage the whole time — a slow batch looked exactly
+        # like a hang.
+        on_stage(
+            "translating",
+            _progress_between(
+                PROGRESS_TRANSLATE_START, PROGRESS_TRANSLATE_END, done_text, total_text
+            ),
+        )
+        logger.info(
+            "translating %s: %d/%d text blocks pending, batch=%d",
+            translation_id,
+            len(pending),
+            total_text,
+            self.translate_batch_size,
+        )
+        self._begin_stage("translating")
+        batch_number = 0
+        index = 0
+        while index < len(pending):
+            size = self.translate_batch_size
+            chunk = pending[index : index + size]
             texts = [(record.source_text or "") for record, _block in chunk]
+            batch_number += 1
+            if batch_number == 1 or batch_number % 25 == 0:
+                self._vram_note(f"translate batch {batch_number} ({size} blocks)")
+            batch_started = time.monotonic()
             try:
                 translations = self.translator.translate_blocks(texts, language)
-            except Exception:
-                # A batch can fail as a whole (one bad row, or the batch no
-                # longer fits in VRAM). Retry block by block so the blocks that
-                # do succeed stay saved for the next attempt.
+            except Exception as exc:  # noqa: BLE001
+                if _looks_like_oom(exc) and size > 1:
+                    # Shrink and retry the same blocks. Dropping straight to one
+                    # block per call turns a 10-minute stage into an hour.
+                    self.translate_batch_size = max(1, size // 2)
+                    logger.warning(
+                        "batch %d (%d blocks) hit an out-of-memory error: %s; "
+                        "halving the batch to %d and retrying these blocks",
+                        batch_number,
+                        size,
+                        exc,
+                        self.translate_batch_size,
+                    )
+                    self._clear_cuda_cache()
+                    self._vram_note(f"batch {batch_number} OOM, retrying smaller")
+                    batch_number -= 1
+                    continue
+                # A batch can also fail as a whole because of one bad row. Retry
+                # block by block so the blocks that do succeed stay saved.
+                logger.warning(
+                    "batch %d (%d blocks) failed: %s; retrying one block at a time",
+                    batch_number,
+                    len(chunk),
+                    exc,
+                )
+                self._clear_cuda_cache()
+                self._vram_note(f"batch {batch_number} failed")
                 for record, _block in chunk:
                     record.translated_text = self.translator.translate_block(
                         record.source_text or "", language
                     )
                     self._save_translated_block(record)
                     done_text += 1
-                    on_stage("translating", 35 + round(50 * done_text / total_text))
+                    on_stage(
+                        "translating",
+                        _progress_between(
+                            PROGRESS_TRANSLATE_START,
+                            PROGRESS_TRANSLATE_END,
+                            done_text,
+                            total_text,
+                        ),
+                    )
+                index += len(chunk)
                 continue
+            elapsed = time.monotonic() - batch_started
+            produced = sum(len(text) for text in translations)
+            rate = produced / elapsed if elapsed > 0 else 0.0
+            self._note(
+                f"batch {batch_number}: {len(chunk)} blocks "
+                f"{format_seconds(elapsed)} "
+                f"{rate:.1f} chars/s "
+                f"{format_vram(vram_snapshot())}"
+            )
             for (record, _block), translated_text in zip(chunk, translations, strict=True):
                 record.translated_text = translated_text
                 self._save_translated_block(record)
-            done_text += len(chunk)
-            on_stage("translating", 35 + round(50 * done_text / total_text))
+                done_text += 1
+                # Per-block heartbeat: a batch of 8 can take minutes, and the
+                # progress bar is the only signal that the run is alive.
+                on_stage(
+                    "translating",
+                    _progress_between(
+                        PROGRESS_TRANSLATE_START,
+                        PROGRESS_TRANSLATE_END,
+                        done_text,
+                        total_text,
+                    ),
+                )
+            index += len(chunk)
 
         for record, block in records:
             if record.kind in {"figure", "table", "formula"}:
@@ -229,7 +422,10 @@ class PaperTranslationPipeline:
                 (record, self._translated_block(block, record.translated_text))
             )
 
-        on_stage("assembling", 90)
+        self._end_stage()
+        self._note(f"translated={done_text}/{total_text}")
+        on_stage("assembling", PROGRESS_ASSEMBLE)
+        self._begin_stage("assembling")
         first_title = next(
             (
                 record.translated_text or record.source_text
@@ -267,6 +463,8 @@ class PaperTranslationPipeline:
             (paper_dir / "source.md").write_text(source_markdown, encoding="utf-8")
             translation.updated_at = utc_now()
             session.commit()
+        self._end_stage()
+        self._note(f"markdown={len(translated_markdown)} chars")
 
     def _layout_or_detect(
         self,
@@ -673,17 +871,43 @@ class PaperTranslationPipeline:
                 flush(page_number)
 
         total = len(pending)
-        on_stage("ocr", 23)
+        self._ocr_regions = total
+        batch = getattr(self.ocr_engine, "batch_size", None)
+        self._note(f"ocr regions={total} batch={batch}")
+        snapshot = vram_snapshot()
+        if snapshot and batch is not None and batch <= 6 and snapshot["free"] > 12:
+            logger.warning(
+                "OCR batch is %d while %.1fG of VRAM is free; raising "
+                "PAPERTRANS_XIAOMI_OCR_BATCH_SIZE would cut this stage several times",
+                batch,
+                snapshot["free"],
+            )
+        on_stage("ocr", PROGRESS_OCR_START)
         try:
             self._recognize_tasks(
                 pending,
-                lambda done, _total: on_stage("ocr", 23 + round(10 * done / total)),
+                lambda done, total_pages: self._ocr_progress(
+                    on_stage, done, total_pages or total
+                ),
                 on_result,
             )
         except Exception:
             # 某一页识别失败不该让已经识别完的页白跑：后面逐页构建时会命中缓存，
             # 失败的那页会再走一次并在这里按原有语义抛出。
             pass
+
+    def _ocr_progress(
+        self,
+        on_stage: Callable[[str, int], None],
+        done: int,
+        total_pages: int,
+    ) -> None:
+        on_stage(
+            "ocr",
+            _progress_between(PROGRESS_OCR_START, PROGRESS_OCR_END, done, total_pages),
+        )
+        if done % 10 == 0 or done == total_pages:
+            self._note(f"ocr {done}/{total_pages} pages {format_vram(vram_snapshot())}")
 
     def _recognize_tasks(
         self,
@@ -974,3 +1198,17 @@ class PaperTranslationPipeline:
                 torch.cuda.empty_cache()
         except ImportError:
             pass
+
+    def _vram_note(self, label: str) -> None:
+        """Record what the allocator owns at a stage boundary.
+
+        ``nvidia-smi`` shows the driver's view, which on Windows keeps pages that
+        torch has already handed back. These numbers are what decides whether the
+        next model actually fits, so they are the ones worth recording.
+        """
+        snapshot = vram_snapshot()
+        if snapshot is None:
+            return
+        logger.info("[vram] %-26s %s", label, format_vram(snapshot))
+        if self._task_log is not None:
+            self._task_log.observe(snapshot)

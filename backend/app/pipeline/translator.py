@@ -1,11 +1,15 @@
 import gc
 import inspect
+import logging
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
 from app.schemas.language import Language
+
+logger = logging.getLogger(__name__)
 from app.pipeline.glossary import Glossary
 from app.pipeline.protect import (
     PlaceholderError,
@@ -17,7 +21,12 @@ from app.pipeline.protect import (
 
 
 class TranslationError(RuntimeError):
-    pass
+    """The model produced unusable output.
+
+    Transient by nature (a bad batch, a truncated reply), so the worker may retry.
+    """
+
+    retryable = True
 
 
 class Translator(Protocol):
@@ -50,6 +59,23 @@ def build_translation_prompt(
     return instruction + source_text
 
 
+def _vram_suffix() -> str:
+    """`` allocated=..G reserved=..G`` for log lines, or nothing without CUDA."""
+    try:
+        import torch
+    except ImportError:
+        return ""
+    try:
+        if not torch.cuda.is_available():
+            return ""
+        return (
+            f" allocated={torch.cuda.memory_allocated() / 2**30:.1f}G"
+            f" reserved={torch.cuda.memory_reserved() / 2**30:.1f}G"
+        )
+    except Exception:  # noqa: BLE001 - logging must never break a load
+        return ""
+
+
 class FakeTranslator:
     def translate(self, text: str, _target: Language) -> str:
         return text.replace("Hello", "Xin chào")
@@ -73,6 +99,14 @@ class HyMtTranslator:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        # transformers 5.x pulls compiled kernels from the Hub on the first
+        # forward pass and verifies the publisher's trust over the network. With
+        # no token or no connectivity that check fails and *every* batch raises,
+        # which looks like a hang because it waits about a minute first. The
+        # eager implementation is fast enough for a 7B translation model.
+        os.environ.setdefault("USE_HUB_KERNELS", "NO")
+
+        logger.info("loading translation weights from %s", self.model_path.name)
         tokenizer = AutoTokenizer.from_pretrained(
             str(self.model_path),
             trust_remote_code=True,
@@ -84,6 +118,13 @@ class HyMtTranslator:
             device_map=self.device_map,
             trust_remote_code=True,
             local_files_only=True,
+            use_kernels=False,
+        )
+        logger.info(
+            "translation weights loaded attn=%s device=%s%s",
+            getattr(model.config, "_attn_implementation", None),
+            next(model.parameters()).device,
+            _vram_suffix(),
         )
         return tokenizer, model.eval()
 
@@ -102,12 +143,14 @@ class HyMtTranslator:
         model, tokenizer = self.model, self.tokenizer
         if model is None and tokenizer is None:
             return
+        logger.info("releasing translation weights%s", _vram_suffix())
         self.model = None
         self.tokenizer = None
         del model
         del tokenizer
         gc.collect()
         self._clear_cuda()
+        logger.info("translation weights released%s", _vram_suffix())
 
     @staticmethod
     def _clear_cuda() -> None:

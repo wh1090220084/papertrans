@@ -11,7 +11,13 @@ MAX_PDF_BYTES = 100 * 1024 * 1024
 
 
 class IngestionError(RuntimeError):
-    pass
+    """The source could not be fetched or read.
+
+    Retrying re-runs the whole pipeline and downloads the same broken file again,
+    so the worker must not treat this as transient.
+    """
+
+    retryable = False
 
 
 @dataclass(frozen=True)

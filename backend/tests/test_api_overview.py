@@ -329,6 +329,28 @@ def test_create_translation_stores_the_overview_flag(tmp_path):
         assert row.auto_overview is True
 
 
+def test_a_rejected_key_stops_the_run_instead_of_failing_every_section(tmp_path):
+    calls: list[str] = []
+
+    def refused(*, system: str, user: str, max_tokens: int) -> str:
+        calls.append(user[:40])
+        raise OverviewModelError("接口密钥无效或没有权限", retryable=False)
+
+    app, settings = _make_app(tmp_path, responder=refused)
+    # One worker makes the saving deterministic: after the first refusal there is
+    # nobody left to start another section.
+    app.state.overview_service.max_workers = 1
+    translation_id = _add_paper(app, settings)
+
+    with TestClient(app) as client:
+        client.post(f"/api/translations/{translation_id}/overview")
+        payload = _wait(client, translation_id)
+
+    assert payload["status"] == "failed"
+    assert "接口不可用" in (payload["error_message"] or "")
+    assert len(calls) == 1
+
+
 def test_missing_overview_returns_404(tmp_path):
     app, settings = _make_app(tmp_path)
     translation_id = _add_paper(app, settings)
