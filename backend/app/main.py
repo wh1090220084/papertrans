@@ -7,6 +7,7 @@ from app import __version__
 from app.api.health import router as health_router
 from app.api.languages import router as languages_router
 from app.api.nodes import router as nodes_router
+from app.api.publish import router as publish_router
 from app.api.overview import router as overview_router
 from app.api.translations import router as translations_router
 from app.core.config import Settings
@@ -67,6 +68,7 @@ def create_app(
     app.include_router(nodes_router, prefix="/api")
     app.include_router(translations_router, prefix="/api")
     app.include_router(overview_router, prefix="/api")
+    app.include_router(publish_router, prefix="/api")
     return app
 
 

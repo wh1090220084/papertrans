@@ -1,5 +1,7 @@
 import type {
   CreateTranslationInput,
+  CsdnCheckResult,
+  CsdnConfig,
   Language,
   LibraryNode,
   ModelApiConfigInput,
@@ -7,6 +9,8 @@ import type {
   Overview,
   OverviewConfig,
   OverviewPlan,
+  PublishInput,
+  PublishRecord,
   Translation,
   TranslationFilters,
 } from "./types";
@@ -212,4 +216,37 @@ export function regenerateOverviewSection(
 
 export function overviewMarkdownUrl(id: string): string {
   return `/api/translations/${id}/overview.md`;
+}
+
+export function getCsdnConfig(): Promise<CsdnConfig> {
+  return request<CsdnConfig>("/api/publish/csdn");
+}
+
+export function saveCsdnConfig(input: {
+  cookie?: string;
+  clear_cookie?: boolean;
+  username?: string;
+  tags?: string[];
+}): Promise<CsdnConfig> {
+  return request<CsdnConfig>("/api/publish/csdn", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function checkCsdnCookie(): Promise<CsdnCheckResult> {
+  return request<CsdnCheckResult>("/api/publish/csdn/check", { method: "POST" });
+}
+
+export function publishToCsdn(id: string, input: PublishInput): Promise<PublishRecord> {
+  return request<PublishRecord>(`/api/translations/${id}/publish/csdn`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function listPublishes(id: string): Promise<PublishRecord[]> {
+  return request<PublishRecord[]>(`/api/translations/${id}/publish`);
 }

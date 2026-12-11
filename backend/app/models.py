@@ -178,3 +178,37 @@ class OverviewSection(Base):
     )
 
     overview: Mapped[PaperOverview] = relationship(back_populates="sections")
+
+
+class PublishRecord(Base):
+    """One attempt to push a paper to an external blog.
+
+    Kept because CSDN's save endpoint answers 200 for several kinds of silent
+    failure, and because re-publishing should update the existing article
+    instead of creating a second copy: ``article_id`` is the key that makes the
+    second publish an update.
+    """
+
+    __tablename__ = "publish_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    translation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("translations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    platform: Mapped[str] = mapped_column(String(20), default="csdn", nullable=False)
+    article_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    url: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    content_kind: Mapped[str] = mapped_column(String(20), default="translated", nullable=False)
+    mode: Mapped[str] = mapped_column(String(20), default="draft", nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="draft", nullable=False)
+    title: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+    )

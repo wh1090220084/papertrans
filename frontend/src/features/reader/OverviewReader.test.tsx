@@ -106,7 +106,7 @@ test("points at the settings page instead of offering a dead button", async () =
 
   expect(await screen.findByText("总结功能还没开启")).toBeInTheDocument();
   const link = screen.getByRole("link", { name: "去配置模型接口" });
-  expect(link).toHaveAttribute("href", "/settings/model-api");
+  expect(link).toHaveAttribute("href", "/settings");
   expect(screen.queryByText("生成总结")).not.toBeInTheDocument();
 });
 

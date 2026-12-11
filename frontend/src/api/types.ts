@@ -147,3 +147,41 @@ export interface TranslationFilters {
   uncategorized?: boolean;
   search?: string;
 }
+
+export interface CsdnConfig {
+  configured: boolean;
+  username: string;
+  tags: string[];
+  categories: string;
+  cookie_hint: string;
+}
+
+export interface CsdnCheckResult {
+  ok: boolean;
+  username: string;
+  recent_titles: string[];
+}
+
+export type PublishContent = "translated" | "overview";
+export type PublishMode = "draft" | "publish";
+
+export interface PublishInput {
+  content: PublishContent;
+  mode: PublishMode;
+  tags?: string[];
+  title?: string;
+  description?: string;
+  read_type?: "public" | "private";
+}
+
+export interface PublishRecord {
+  id: string;
+  article_id: string;
+  url: string;
+  content_kind: string;
+  mode: string;
+  state: string;
+  title: string;
+  warnings: string[];
+  created_at: string;
+}

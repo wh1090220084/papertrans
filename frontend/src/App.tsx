@@ -8,10 +8,8 @@ const PaperPage = lazy(() =>
   import("./pages/PaperPage").then((module) => ({ default: module.PaperPage })),
 );
 
-const ModelApiSettingsPage = lazy(() =>
-  import("./pages/ModelApiSettingsPage").then((module) => ({
-    default: module.ModelApiSettingsPage,
-  })),
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((module) => ({ default: module.SettingsPage })),
 );
 
 export function App() {
@@ -28,13 +26,14 @@ export function App() {
           }
         />
         <Route
-          path="/settings/model-api"
+          path="/settings"
           element={
             <Suspense fallback={<div className="route-loading">正在打开设置</div>}>
-              <ModelApiSettingsPage />
+              <SettingsPage />
             </Suspense>
           }
         />
+        <Route path="/settings/model-api" element={<Navigate replace to="/settings" />} />
         <Route path="*" element={<Navigate replace to="/" />} />
       </Routes>
     </AppShell>

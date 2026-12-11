@@ -33,11 +33,11 @@ function EnablementPanel() {
       <p>
         总结需要调用一个模型接口。没配置之前，这里不会发出任何请求，论文正文也不会离开本机。
       </p>
-      <Link className="toolbar-button primary" to="/settings/model-api">
+      <Link className="toolbar-button primary" to="/settings">
         去配置模型接口
       </Link>
       <p className="overview-muted">
-        左下角「模型接口」也是同一个入口。
+        左下角「设置」也是同一个入口。
       </p>
     </div>
   );

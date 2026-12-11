@@ -1,4 +1,4 @@
-import { ArrowLeft, FileDown, RotateCcw } from "lucide-react";
+import { ArrowLeft, FileDown, RotateCcw, Send } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import type { Translation } from "../../api/types";
@@ -13,6 +13,7 @@ interface ReaderToolbarProps {
   onModeChange: (mode: ReaderMode) => void;
   onRetry: () => void;
   retrying: boolean;
+  onPublish: () => void;
 }
 
 const MODES: Array<{ value: ReaderMode; label: string }> = [
@@ -28,6 +29,7 @@ export function ReaderToolbar({
   onModeChange,
   onRetry,
   retrying,
+  onPublish,
 }: ReaderToolbarProps) {
   return (
     <div className="reader-toolbar">
@@ -63,14 +65,20 @@ export function ReaderToolbar({
           </button>
         )}
         {paper.status === "completed" && (
-          <a
-            className="toolbar-button primary"
-            href={translationExportUrl(paper.id)}
-            download
-          >
-            <FileDown size={16} />
-            导出 Markdown
-          </a>
+          <>
+            <button className="toolbar-button" type="button" onClick={onPublish}>
+              <Send size={16} />
+              发布到 CSDN
+            </button>
+            <a
+              className="toolbar-button primary"
+              href={translationExportUrl(paper.id)}
+              download
+            >
+              <FileDown size={16} />
+              导出 Markdown
+            </a>
+          </>
         )}
       </div>
     </div>

@@ -148,7 +148,7 @@ export function NewTranslationPanel({ languages, onCreated }: NewTranslationPane
           </button>
           {!overviewAvailable && (
             <p className="overview-toggle-hint">
-              需先 <Link to="/settings/model-api">配置模型接口</Link>
+              需先 <Link to="/settings">配置模型接口</Link>
             </p>
           )}
 

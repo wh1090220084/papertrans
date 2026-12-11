@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "papertrans-backend"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local paper translation workspace"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "fastapi>=0.135,<0.136",
   "httpx>=0.28,<1",
+  "markdown-it-py>=4,<5",
   "pillow>=11,<13",
   "pydantic>=2.11,<3",
   "pymupdf>=1.26,<2",

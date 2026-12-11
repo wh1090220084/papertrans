@@ -7,6 +7,7 @@ import { getTranslatedMarkdown, getTranslation, retryTranslation } from "../api/
 import { MarkdownReader } from "../features/reader/MarkdownReader";
 import { OverviewReader } from "../features/reader/OverviewReader";
 import { PdfReader } from "../features/reader/PdfReader";
+import { PublishDialog } from "../features/reader/PublishDialog";
 import { ReaderToolbar, type ReaderMode } from "../features/reader/ReaderToolbar";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -19,6 +20,7 @@ export function PaperPage() {
   const queryClient = useQueryClient();
   const [mode, setMode] = useState<ReaderMode>("split");
   const [pdfPage, setPdfPage] = useState<number | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
   const paperQuery = useQuery({
     queryKey: ["translation", id],
     queryFn: () => getTranslation(id!),
@@ -70,6 +72,7 @@ export function PaperPage() {
         onModeChange={setMode}
         onRetry={() => retryMutation.mutate()}
         retrying={retryMutation.isPending}
+        onPublish={() => setPublishOpen(true)}
       />
       {paper.error_message && <div className="reader-error">{paper.error_message}</div>}
       {paper.status !== "completed" && paper.status !== "failed" && (
@@ -109,6 +112,9 @@ export function PaperPage() {
               </div>
             ))}
         </div>
+      )}
+      {publishOpen && (
+        <PublishDialog paperId={paper.id} onClose={() => setPublishOpen(false)} />
       )}
     </section>
   );
