@@ -1,3 +1,4 @@
+import logging
 import shutil
 from io import BytesIO
 from pathlib import Path
@@ -30,6 +31,8 @@ from app.services.queue import (
 )
 from app.services.storage import create_translation_dir
 from app.services.storage import safe_child
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/translations", tags=["translations"])
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -326,7 +329,14 @@ def delete_translation(
     # The record is gone, so a leftover directory is garbage rather than data
     # loss; a locked file must not turn a successful delete into a 500.
     if paper_dir.exists():
-        shutil.rmtree(paper_dir, ignore_errors=True)
+        try:
+            shutil.rmtree(paper_dir, ignore_errors=True)
+        except BaseException:  # noqa: BLE001 - never fail the request over cleanup
+            logger.warning("could not remove %s after deleting the record", paper_dir, exc_info=True)
+        if paper_dir.exists():
+            # Windows keeps locked files; without this line the leftover is
+            # invisible — no row to manage it and no log to explain it.
+            logger.warning("paper directory survived deletion: %s", paper_dir)
     return FastAPIResponse(status_code=status.HTTP_204_NO_CONTENT)
 
 

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
+from app import __version__
 from app.api.health import router as health_router
 from app.api.languages import router as languages_router
 from app.api.nodes import router as nodes_router
@@ -35,7 +36,7 @@ def create_app(
     engine = create_engine_for_url(resolved.database_url)
     Base.metadata.create_all(bind=engine)
     migrate_schema(engine)
-    app = FastAPI(title="Paper Translation", lifespan=app_lifespan)
+    app = FastAPI(title="Paper Translation", version=__version__, lifespan=app_lifespan)
     app.state.settings = resolved
     app.state.engine = engine
     app.state.session_factory = create_session_factory(engine)
